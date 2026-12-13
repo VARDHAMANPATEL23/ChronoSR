@@ -1,0 +1,35 @@
+# Build & tool caches
+vidboost/target/
+.build/
+.venv*/
+**/__pycache__/
+*.pyc
+.DS_Store
+
+# Downloaded models / third-party clones
+models/
+Practical-RIFE/
+
+# Working directories, logs, media & archives
+rife_work*/
+vidboost_work*/
+logs/
+diffss/
+pre-demos/*
+!pre-demos/.gitkeep
+temp/*
+!temp/.keep
+
+*.mp4
+*.mkv
+*.mov
+*.m4a
+*.wav
+*.png
+*.jpg
+*.jpeg
+*.zip
+*.tar.gz
+
+PROJECT_CONTEXT.md
+VIDBOOST_AGENT_SPEC.md
