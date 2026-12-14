@@ -1,14 +1,15 @@
 [package]
 name = "vidboost"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
-description = "Chunked, parallel frame interpolation on top of ffmpeg"
+description = "Real-time GPU optical-flow frame interpolation, upscaling, and live capture engine"
 
 [features]
 default = []
 metal = ["wgpu/metal"]
 
 [dependencies]
+crossbeam-channel = "0.5"
 rayon = "=1.10.0"
 wgpu = { version = "30.0.2", default-features = false, features = [
 	"std",

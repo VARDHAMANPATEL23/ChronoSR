@@ -33,3 +33,5 @@ temp/*
 
 PROJECT_CONTEXT.md
 VIDBOOST_AGENT_SPEC.md
+chronosr_optimization_spec.md
+chronosr_upscaling_framegen_integration_spec.md
