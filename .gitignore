@@ -33,6 +33,10 @@ temp/*
 !assets/brand/
 !assets/brand/*.jpg
 !assets/brand/*.png
+!web/
+!web/assets/
+!web/assets/*.jpg
+!web/assets/*.png
 *.zip
 *.tar.gz
 

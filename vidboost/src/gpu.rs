@@ -2318,10 +2318,26 @@ fn rcas_linear(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+pub fn portable_wgsl_sources() -> [(&'static str, &'static str); 7] {
+    [
+        ("down", SHADER_DOWN_BODY),
+        ("census", SHADER_CENSUS_BODY),
+        ("cut", SHADER_CUT_BODY),
+        ("flow", SHADER_FLOW_BODY),
+        ("mid", SHADER_MID_BODY),
+        ("warp", SHADER_WARP_BODY),
+        ("rcas", SHADER_RCAS_BODY),
+    ]
+}
+
 pub struct GpuCtx {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_name: String,
+    pub device_type: String,
+    pub backend_api: String,
+    pub max_texture_dim_2d: u32,
+    pub max_wg_storage_bytes: u32,
     pub uses_f16: bool,
     pub has_timestamps: bool,
     timestamp_period_ns: f32,
@@ -2442,6 +2458,8 @@ impl GpuCtx {
         };
 
         let limits = adapter.limits();
+        let max_texture_dim_2d = limits.max_texture_dimension_2d;
+        let max_wg_storage_bytes = limits.max_compute_workgroup_storage_size;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("vidboost-v2.5-gpu"),
             required_features,
@@ -2681,10 +2699,17 @@ impl GpuCtx {
         let rcas_aligned_pipe = make_pipe(&rcas_pl, &rcas_mod, "rcas_aligned");
         let rcas_linear_pipe = make_pipe(&rcas_pl, &rcas_mod, "rcas_linear");
 
+        let device_type = format!("{:?}", info.device_type);
+        let backend_api = format!("{:?}", info.backend);
+
         Ok(Arc::new(Self {
             device,
             queue,
             adapter_name: info.name,
+            device_type,
+            backend_api,
+            max_texture_dim_2d,
+            max_wg_storage_bytes,
             uses_f16: use_f16,
             has_timestamps,
             timestamp_period_ns,
@@ -3647,6 +3672,25 @@ impl GpuSession {
     pub fn notify_static_cut_reset(&mut self) {
         if self.upscale == UpscaleMode::Tsr {
             self.hist_valid = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_wgsl_sources_expand_cleanly_f16_and_f32() {
+        let srcs = portable_wgsl_sources();
+        assert_eq!(srcs.len(), 7);
+        for (name, body) in srcs {
+            let s16 = build_shader_source(body, true, "r16float", "rg16float", "r8unorm", "rg8unorm");
+            let s32 = build_shader_source(body, false, "r32float", "rgba16float", "r32float", "rgba16float");
+            assert!(s16.contains("enable f16;"), "{name} missing f16 enable");
+            assert!(s32.contains("alias flt = f32;"), "{name} missing f32 alias");
+            assert!(!s16.contains("__PYR_FMT__") && !s32.contains("__FLOW_FMT__"));
+            assert!(!s16.contains("__HIST_Y_FMT__") && !s32.contains("__HIST_UV_FMT__"));
         }
     }
 }

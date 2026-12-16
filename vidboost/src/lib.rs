@@ -58,6 +58,15 @@ impl Encoder {
             Self::Videotoolbox => "VideoToolbox (h264_videotoolbox)",
         }
     }
+
+    pub fn cli_flag(&self) -> &'static str {
+        match self {
+            Self::Vaapi => "vaapi",
+            Self::X264 => "x264",
+            Self::Nvenc => "nvenc",
+            Self::Videotoolbox => "videotoolbox",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,6 +110,7 @@ pub struct Cfg {
     pub encoder: Encoder,
     pub hwdecode: bool,
     pub hwdecode_mode: HwDecode,
+    pub auto_tune: bool,
     pub in_fps: usize,
     pub fps: usize,
     pub chunk: usize,
@@ -142,6 +152,7 @@ impl Default for Cfg {
             encoder: default_encoder(),
             hwdecode: false,
             hwdecode_mode: HwDecode::Off,
+            auto_tune: false,
             in_fps: DEFAULT_SRC_FPS,
             fps: 60,
             chunk: 60,
@@ -180,12 +191,131 @@ pub struct MediaInfo {
     pub color: ColorTags,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceTier {
+    DiscreteWorkstation,
+    IntegratedLaptop,
+    MobileTile,
+    CpuFallback,
+}
+
+impl DeviceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DiscreteWorkstation => "Discrete GPU",
+            Self::IntegratedLaptop => "Integrated Shared-TDP GPU",
+            Self::MobileTile => "Mobile Tile GPU",
+            Self::CpuFallback => "CPU Fallback",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HardwarePresetRecommendation {
+    pub tier: DeviceTier,
+    pub backend: Backend,
+    pub upscale: UpscaleMode,
+    pub encoder: Encoder,
+    pub hwdecode: bool,
+    pub workers: usize,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuSummary {
     pub adapter_name: String,
     pub api_name: String,
+    pub device_type: String,
+    pub device_tier: DeviceTier,
+    pub max_texture_dim_2d: u32,
+    pub max_wg_storage_bytes: u32,
     pub uses_f16: bool,
     pub has_timestamps: bool,
+}
+
+pub fn classify_device_tier(device_type: &str, adapter_name: &str) -> DeviceTier {
+    let lower = adapter_name.to_ascii_lowercase();
+    if lower.contains("adreno")
+        || lower.contains("mali")
+        || lower.contains("immortalis")
+        || lower.contains("powervr")
+        || lower.contains("apple") && (lower.contains("a1") || lower.contains("mobile"))
+    {
+        return DeviceTier::MobileTile;
+    }
+    match device_type {
+        "DiscreteGpu" => DeviceTier::DiscreteWorkstation,
+        "IntegratedGpu" => DeviceTier::IntegratedLaptop,
+        "Cpu" => DeviceTier::CpuFallback,
+        _ => {
+            if lower.contains("uhd") || lower.contains("iris") || lower.contains("radeon graphics") {
+                DeviceTier::IntegratedLaptop
+            } else {
+                DeviceTier::DiscreteWorkstation
+            }
+        }
+    }
+}
+
+pub fn recommend_hardware_preset(
+    gpu: Option<&GpuSummary>,
+    preferred_enc: Encoder,
+) -> HardwarePresetRecommendation {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let Some(g) = gpu else {
+        return HardwarePresetRecommendation {
+            tier: DeviceTier::CpuFallback,
+            backend: Backend::Native,
+            upscale: UpscaleMode::None,
+            encoder: preferred_enc,
+            hwdecode: false,
+            workers: (cpus / 4).clamp(1, 3),
+            reason: "No hardware GPU adapter detected; falling back to SIMD CPU workers.".into(),
+        };
+    };
+    match g.device_tier {
+        DeviceTier::DiscreteWorkstation => HardwarePresetRecommendation {
+            tier: g.device_tier,
+            backend: Backend::Vulkan,
+            upscale: UpscaleMode::Fsr1,
+            encoder: preferred_enc,
+            hwdecode: true,
+            workers: 2,
+            reason: "Discrete GPU detected: separate media engine supports HW decode + FSR1/TSR headroom."
+                .into(),
+        },
+        DeviceTier::IntegratedLaptop => HardwarePresetRecommendation {
+            tier: g.device_tier,
+            backend: Backend::Vulkan,
+            upscale: UpscaleMode::Sgsr,
+            encoder: preferred_enc,
+            hwdecode: cfg!(target_os = "macos"),
+            workers: 1,
+            reason: "Shared-TDP iGPU: SGSR v1 single-pass spatial + CPU decode preserves 60fps EU budget."
+                .into(),
+        },
+        DeviceTier::MobileTile => HardwarePresetRecommendation {
+            tier: g.device_tier,
+            backend: Backend::Vulkan,
+            upscale: UpscaleMode::Sgsr,
+            encoder: preferred_enc,
+            hwdecode: true,
+            workers: 1,
+            reason: "Mobile tile GPU: single-pass SGSR v1 minimizes tile-memory & bandwidth pressure."
+                .into(),
+        },
+        DeviceTier::CpuFallback => HardwarePresetRecommendation {
+            tier: DeviceTier::CpuFallback,
+            backend: Backend::Native,
+            upscale: UpscaleMode::None,
+            encoder: preferred_enc,
+            hwdecode: false,
+            workers: (cpus / 4).clamp(1, 3),
+            reason: "Software adapter: using multi-core Native AVX/Rayon backend.".into(),
+        },
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -302,20 +432,62 @@ pub fn default_encoder() -> Encoder {
 
 pub fn probe_gpu() -> Result<GpuSummary, String> {
     let ctx = gpu::GpuCtx::init()?;
-    let api_name = if cfg!(target_os = "macos") {
-        "Metal"
-    } else if cfg!(target_os = "windows") {
-        "Vulkan/DX12"
-    } else {
-        "Vulkan"
-    }
-    .to_string();
+    let api_name = ctx.backend_api.clone();
+    let device_tier = classify_device_tier(&ctx.device_type, &ctx.adapter_name);
     Ok(GpuSummary {
         adapter_name: ctx.adapter_name.clone(),
         api_name,
+        device_type: ctx.device_type.clone(),
+        device_tier,
+        max_texture_dim_2d: ctx.max_texture_dim_2d,
+        max_wg_storage_bytes: ctx.max_wg_storage_bytes,
         uses_f16: ctx.uses_f16,
         has_timestamps: ctx.has_timestamps,
     })
+}
+
+pub fn print_probe_report() {
+    let ff = check_ffmpeg();
+    let gpu = probe_gpu();
+    let enc = default_encoder();
+    let rec = recommend_hardware_preset(gpu.as_ref().ok(), enc);
+    println!("ChronoSR / vidboost v3.0 Hardware Probe");
+    println!("  OS / Arch       : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+    match &gpu {
+        Ok(g) => {
+            println!("  GPU Adapter     : {}", g.adapter_name);
+            println!("  Compute API     : {} ({})", g.api_name, g.device_type);
+            println!("  Device Tier     : {}", g.device_tier.as_str());
+            println!(
+                "  Compute Limits  : f16={}, timestamps={}, maxTex2D={}, maxWgShmem={} B",
+                g.uses_f16, g.has_timestamps, g.max_texture_dim_2d, g.max_wg_storage_bytes
+            );
+        }
+        Err(e) => println!("  GPU Adapter     : unavailable ({e})"),
+    }
+    match ff {
+        Ok(v) => println!("  FFmpeg          : {v}"),
+        Err(e) => println!("  FFmpeg          : {e}"),
+    }
+    println!(
+        "  HW Encoders     : vaapi={}, nvenc={}, videotoolbox={}",
+        vaapi_available(),
+        ffmpeg_has_encoder("h264_nvenc"),
+        cfg!(target_os = "macos") && ffmpeg_has_encoder("h264_videotoolbox")
+    );
+    println!(
+        "  Recommended     : --backend {} --upscale {} --encoder {} {}--workers {}",
+        match rec.backend {
+            Backend::Vulkan => "vulkan",
+            Backend::Native => "native",
+            _ => "vulkan",
+        },
+        rec.upscale.as_str(),
+        rec.encoder.cli_flag(),
+        if rec.hwdecode { "--hwdecode " } else { "" },
+        rec.workers
+    );
+    println!("  Rationale       : {}", rec.reason);
 }
 
 pub fn default_output_for_input(inp: &Path) -> PathBuf {
@@ -453,7 +625,7 @@ pub fn probe_media(input: &Path) -> Result<MediaInfo, String> {
 
 pub fn print_usage() {
     eprintln!(
-        "vidboost v2.9 - real-time GPU frame interpolation, super-resolution & live capture
+        "vidboost v3.0 - cross-platform GPU optical-flow framegen, super-resolution & live capture
 
 File mode:
   vidboost -i input.mp4 [-o output.mp4] [options]
@@ -461,10 +633,15 @@ File mode:
 Live capture mode:
   vidboost --live /dev/video0 [-o live_capture.mkv] [options]
 
+Hardware diagnostic:
+  vidboost --probe
+
 Options:
   -i FILE              input video (e.g. 30 fps or 60 fps duplicated capture)
   --live DEV           live capture device (/dev/video0 on Linux, AVFoundation/DirectShow index/name); outputs .mkv by default
   -o FILE              output video (default: <input>_boosted.mp4 or live_capture.mkv)
+  --probe              inspect device GPU compute API, FP16/limits, HW encoders & recommended preset
+  --auto-tune          auto-select optimal upscaler, workers & decode mode for detected GPU tier
   --upscale MODE       none | sgsr | fsr1 | tsr (default: none at 1:1, sgsr when scaling)
   --scale F            output scale factor (e.g. 1.5, 2.0); enforces even NV12 dimensions
   --out-res WxH        target output resolution (alias: --resolution WxH)
@@ -496,6 +673,7 @@ Options:
 
 pub enum CliParseOutcome {
     Help,
+    Probe,
     Config(Box<Cfg>),
 }
 
@@ -674,6 +852,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
                 i += 1;
             }
             "--keep" => cfg.keep = true,
+            "--probe" => return Ok(CliParseOutcome::Probe),
+            "--auto-tune" => cfg.auto_tune = true,
             "-h" | "--help" => return Ok(CliParseOutcome::Help),
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -2254,20 +2434,36 @@ pub fn run_pipeline(
 
     let gpu_ctx = if cfg.backend == Backend::Vulkan {
         let ctx = gpu::GpuCtx::init().map_err(|e| format!("GPU init failed: {e}"))?;
-        let api_name = if cfg!(target_os = "macos") {
-            "Metal"
-        } else if cfg!(target_os = "windows") {
-            "Vulkan/DX12"
-        } else {
-            "Vulkan"
-        }
-        .to_string();
+        let api_name = ctx.backend_api.clone();
         let summary = GpuSummary {
             adapter_name: ctx.adapter_name.clone(),
-            api_name: api_name.clone(),
+            api_name: ctx.backend_api.clone(),
+            device_type: ctx.device_type.clone(),
+            device_tier: classify_device_tier(&ctx.device_type, &ctx.adapter_name),
+            max_texture_dim_2d: ctx.max_texture_dim_2d,
+            max_wg_storage_bytes: ctx.max_wg_storage_bytes,
             uses_f16: ctx.uses_f16,
             has_timestamps: ctx.has_timestamps,
         };
+        if cfg.auto_tune {
+            let rec = recommend_hardware_preset(Some(&summary), cfg.encoder);
+            if cfg.upscale.is_none() {
+                cfg.upscale = Some(rec.upscale);
+            }
+            cfg.hwdecode = rec.hwdecode;
+            cfg.workers = rec.workers;
+            emit_log(
+                &events,
+                format!(
+                    "[auto-tune] {}: upscale={}, hwdecode={}, workers={} ({})",
+                    rec.tier.as_str(),
+                    rec.upscale.as_str(),
+                    rec.hwdecode,
+                    rec.workers,
+                    rec.reason
+                ),
+            );
+        }
         if let Some(tx) = &events {
             let _ = tx.send(ProgressEvent::GpuReady(summary.clone()));
         }
@@ -2660,4 +2856,44 @@ pub fn run_pipeline(
         let _ = tx.send(ProgressEvent::Finished(cfg.output.clone()));
     }
     Ok(cfg.output.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_tiers_and_auto_tune_presets() {
+        assert_eq!(classify_device_tier("IntegratedGpu", "Intel(R) UHD Graphics 620"), DeviceTier::IntegratedLaptop);
+        assert_eq!(classify_device_tier("DiscreteGpu", "NVIDIA GeForce RTX 4070"), DeviceTier::DiscreteWorkstation);
+        assert_eq!(classify_device_tier("IntegratedGpu", "Qualcomm Adreno 750"), DeviceTier::MobileTile);
+
+        let igpu = GpuSummary {
+            adapter_name: "Intel(R) UHD Graphics 620".into(),
+            api_name: "Vulkan".into(),
+            device_type: "IntegratedGpu".into(),
+            device_tier: DeviceTier::IntegratedLaptop,
+            max_texture_dim_2d: 16384,
+            max_wg_storage_bytes: 65536,
+            uses_f16: true,
+            has_timestamps: true,
+        };
+        let rec = recommend_hardware_preset(Some(&igpu), Encoder::Vaapi);
+        assert_eq!(rec.upscale, UpscaleMode::Sgsr);
+        assert_eq!(rec.workers, 1);
+
+        let cpu_rec = recommend_hardware_preset(None, Encoder::X264);
+        assert_eq!(cpu_rec.tier, DeviceTier::CpuFallback);
+        assert_eq!(cpu_rec.backend, Backend::Native);
+    }
+
+    #[test]
+    fn cli_parses_probe_and_auto_tune() {
+        assert!(matches!(parse_cli_args(&["--probe".into()]), Ok(CliParseOutcome::Probe)));
+        let out = parse_cli_args(&["-i".into(), "clip.mp4".into(), "--auto-tune".into()]).unwrap();
+        match out {
+            CliParseOutcome::Config(cfg) => assert!(cfg.auto_tune),
+            _ => panic!("expected config"),
+        }
+    }
 }

@@ -344,6 +344,42 @@
       color: var(--accent-amber);
     }
 
+    .studio-grid {
+      margin-top: 28px;
+      display: grid;
+      grid-template-columns: 1.25fr 0.75fr;
+      gap: 24px;
+      align-items: start;
+    }
+
+    .canvas-stage {
+      background: #07090D;
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .canvas-stage canvas {
+      display: block;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #07090D;
+    }
+
+    .stage-bar {
+      padding: 12px 16px;
+      background: var(--bg-card);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 0.9rem;
+    }
+
+    input[type="range"] {
+      accent-color: var(--accent-cyan);
+    }
+
     /* Multi-Screen Responsive Gallery */
     .split-showcase {
       margin-top: 32px;
@@ -485,6 +521,7 @@
     /* Tablet breakpoint */
     @media (max-width: 960px) {
       .hero-grid,
+      .studio-grid,
       .split-showcase {
         grid-template-columns: 1fr;
       }
@@ -524,17 +561,17 @@
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a class="brand" href="#top">
-        <img src="../assets/brand/chronosr_icon.jpg" alt="ChronoSR mark">
+        <img src="./assets/chronosr_icon.jpg" alt="ChronoSR mark">
         <span>CHRONOSR</span>
-        <span class="brand-ver">v2.9</span>
+        <span class="brand-ver">v3.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
+        <a href="#studio">WebGPU Studio</a>
         <a href="#probe">Hardware Probe</a>
         <a href="#multiscreen">Responsive UI</a>
-        <a href="#v3-roadmap">v3.0 Compute Matrix</a>
-        <a href="#brand">Brand System</a>
+        <a href="#v3-roadmap">Compute Matrix</a>
       </nav>
-      <a class="btn-primary" href="#probe">Probe Device</a>
+      <a class="btn-primary" href="#studio">Launch Studio</a>
     </div>
   </header>
 
@@ -548,11 +585,11 @@
             super-resolution on Vulkan, Metal, DirectX 12, and upcoming browser WebGPU compute.
           </p>
           <div class="hero-actions">
-            <button id="probe-btn" class="btn-primary" type="button">Probe Hardware APIs</button>
-            <a class="btn-secondary" href="#v3-roadmap">Explore v3.0 Targets</a>
+            <a class="btn-primary" href="#studio">Open Browser GPU Studio</a>
+            <button id="probe-btn" class="btn-secondary" type="button">Probe Hardware APIs</button>
           </div>
           <figure class="hero-figure">
-            <img src="../assets/brand/chronosr_web_desktop.jpg" alt="ChronoSR Studio desktop and browser workstation interface concept">
+            <img src="./assets/chronosr_web_desktop.jpg" alt="ChronoSR Studio desktop and browser workstation interface concept">
             <figcaption>ChronoSR Studio workstation concept: split-frame comparison, optical-flow overlay, and 33.3 ms stage budget.</figcaption>
           </figure>
         </div>
@@ -587,9 +624,9 @@
           </div>
 
           <div class="budget-meter">
-            <div style="display: flex; justify-content: space-between; align-items: baseline;">
+            <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap;">
               <span class="stat-k">UHD 620 Measured Time / 30fps Pair</span>
-              <strong id="budget-val" style="font-size: 1.15rem; font-variant-numeric: tabular-nums;">23.6 ms · 1.41× realtime</strong>
+              <strong id="budget-val" style="font-size: 1.08rem; font-variant-numeric: tabular-nums; white-space: nowrap;">23.6 ms · 1.41× realtime</strong>
             </div>
             <div class="meter-track" aria-hidden="true">
               <div id="meter-fill" class="meter-fill" style="width: 31%;"></div>
@@ -624,24 +661,90 @@
       </div>
     </section>
 
-    <section id="multiscreen" class="band band-panel">
+    <section id="studio" class="band band-panel">
+      <div class="wrap">
+        <h2 class="reveal">Run ChronoSR right inside your browser.</h2>
+        <p class="lead reveal">
+          Drop a video clip, use your camera, or run the built-in 60 fps test stream directly through ChronoSR WebGPU compute shaders and hardware WebCodecs export.
+        </p>
+
+        <div class="studio-grid reveal">
+          <div class="canvas-stage">
+            <div style="position: relative; width: 100%; aspect-ratio: 16 / 9; background: #07090D;">
+              <canvas id="gpu-canvas" width="960" height="540"></canvas>
+              <canvas id="studio-idle-canvas" width="960" height="540" style="position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;"></canvas>
+            </div>
+            <div class="stage-bar">
+              <label style="display: flex; align-items: center; gap: 10px; flex: 1; min-width: 210px;">
+                <span style="color: var(--ink-muted);">Before / After Wipe</span>
+                <input id="wipe-slider" type="range" min="0" max="100" value="45" style="flex: 1;">
+              </label>
+              <span id="studio-fps-readout" style="color: var(--accent-cyan); font-weight: 700; font-variant-numeric: tabular-nums;">Idle · WebGPU Ready</span>
+            </div>
+          </div>
+
+          <div class="workbench" style="margin-top: 0;">
+            <div class="wb-header">
+              <h3>Browser GPU Controls</h3>
+              <span id="studio-tier" style="color: var(--accent-amber); font-size: 0.88rem; font-weight: 700;">Auto Tier</span>
+            </div>
+            <div class="wb-controls">
+              <div>
+                <div class="stat-k" style="margin-bottom: 6px;">Input Source</div>
+                <div class="pill-row">
+                  <label class="pill" style="display: inline-flex; align-items: center; cursor: pointer;">
+                    Pick Video File
+                    <input id="file-input" type="file" accept="video/*" style="display: none;">
+                  </label>
+                  <button id="demo-btn" class="pill" aria-pressed="false" type="button">Run Demo Motion</button>
+                  <button id="cam-btn" class="pill" aria-pressed="false" type="button">Live Camera</button>
+                </div>
+              </div>
+              <div>
+                <div class="stat-k" style="margin-bottom: 6px;">WebGPU Scale</div>
+                <div class="pill-row">
+                  <button class="pill scale-btn" data-scale="1.0" aria-pressed="false" type="button">1.0× Native</button>
+                  <button class="pill scale-btn" data-scale="1.5" aria-pressed="true" type="button">1.5× Upscale</button>
+                  <button class="pill scale-btn" data-scale="2.0" aria-pressed="false" type="button">2.0× Upscale</button>
+                </div>
+              </div>
+              <div>
+                <div class="stat-k" style="margin-bottom: 6px;">Adaptive Sharpness: <span id="sharp-lbl">0.20</span></div>
+                <input id="sharp-slider" type="range" min="0" max="1" step="0.05" value="0.20" style="width: 100%;">
+              </div>
+            </div>
+
+            <div class="hero-actions" style="margin-top: 20px;">
+              <button id="export-btn" class="btn-primary" type="button">Boost &amp; Download 60fps</button>
+              <button id="stop-studio-btn" class="btn-secondary" type="button">Stop</button>
+            </div>
+            <p id="studio-status" class="lead" style="font-size: 0.9rem; margin-top: 12px;">
+              Loads locally via WebGPU without uploading your video to any server.
+            </p>
+            <a id="download-link" class="btn-primary" style="display: none; margin-top: 10px;" download="chronosr_boosted_60fps.webm">Save chronosr_boosted_60fps.webm</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="multiscreen" class="band">
       <div class="wrap">
         <h2 class="reveal">Built from phone to desktop.</h2>
         <p class="lead reveal">
-          The v2.9 patch introduces responsive Compact (&lt; 640 px), Medium (640–1019 px), and Expanded (&gt;= 1020 px)
+          Responsive Compact (&lt; 640 px), Medium (640–1019 px), and Expanded (&gt;= 1020 px)
           workspaces across the native Rust app and v3.0 browser target.
         </p>
 
         <div class="split-showcase">
           <figure class="media-block reveal">
-            <img src="../assets/brand/chronosr_mobile_flow.jpg" alt="ChronoSR Mobile responsive three-screen interface concept">
+            <img src="./assets/chronosr_mobile_flow.jpg" alt="ChronoSR Mobile responsive three-screen interface concept">
             <figcaption class="media-meta">
               <h3>Smartphone &amp; Handheld Flow</h3>
               <p>Single-column Studio, Compute, and Telemetry tabs anchored by a 44 px bottom Start/Stop dock for one-handed mobile processing.</p>
             </figcaption>
           </figure>
           <figure class="media-block reveal">
-            <img src="../assets/brand/chronosr_web_desktop.jpg" alt="ChronoSR Desktop and Browser responsive workstation">
+            <img src="./assets/chronosr_web_desktop.jpg" alt="ChronoSR Desktop and Browser responsive workstation">
             <figcaption class="media-meta">
               <h3>Desktop &amp; Tablet Workstation</h3>
               <p>Simultaneous parameter controls on the left with live GPU pass timing bars, CLI command generator, and log console on the right.</p>
@@ -651,7 +754,7 @@
       </div>
     </section>
 
-    <section id="v3-roadmap" class="band">
+    <section id="v3-roadmap" class="band band-panel">
       <div class="wrap">
         <h2 class="reveal">Version 3.0 compute targets.</h2>
         <p class="lead reveal">
@@ -699,7 +802,7 @@
       </div>
     </section>
 
-    <section id="brand" class="band band-panel">
+    <section id="brand" class="band">
       <div class="wrap">
         <h2 class="reveal">ChronoSR brand system.</h2>
         <p class="lead reveal">
@@ -707,7 +810,7 @@
         </p>
 
         <figure class="brandkit-panel reveal">
-          <img src="../assets/brand/chronosr_brandkit.jpg" alt="ChronoSR master brand guidelines board">
+          <img src="./assets/chronosr_brandkit.jpg" alt="ChronoSR master brand guidelines board">
         </figure>
 
         <div class="swatches reveal">
@@ -738,11 +841,12 @@
 
   <footer>
     <div class="wrap footer-inner">
-      <span>ChronoSR / vidboost v2.9 Patch Update — Multi-Screen UI &amp; v3.0 Hardware Architecture Preview</span>
+      <span>ChronoSR / vidboost v3.0 — Cross-Platform GPU Frame Generation &amp; Super-Resolution</span>
       <span>Benchmarks shown: Intel UHD Graphics 620 · VA-API NV12 · Vulkan FP16</span>
     </div>
   </footer>
 
+  <script src="./chronosr-webgpu.js"></script>
   <script>
     (function () {
       const BENCH = {
@@ -867,6 +971,346 @@
       document.getElementById("probe-btn").addEventListener("click", probeHardware);
       updateMeter();
 
+      // WebGPU Browser Studio Controller
+      const canvas = document.getElementById("gpu-canvas");
+      const idleCanvas = document.getElementById("studio-idle-canvas");
+      if (idleCanvas && window.ChronoWebGpu) {
+        const ictx = idleCanvas.getContext("2d");
+        if (ictx) {
+          window.ChronoWebGpu.drawSyntheticTestFrame(ictx, idleCanvas.width, idleCanvas.height, 14);
+        }
+      }
+      const readoutEl = document.getElementById("studio-fps-readout");
+      const statusEl = document.getElementById("studio-status");
+      const tierEl = document.getElementById("studio-tier");
+      const dlLink = document.getElementById("download-link");
+      let studioScale = 1.5;
+      let studioSharpness = 0.20;
+      let wipeFrac = 0.45;
+      let activeAbort = { stop: false };
+      let gpuEngine = null;
+      let canvasCtx = null;
+
+      document.querySelectorAll(".scale-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          studioScale = parseFloat(btn.dataset.scale);
+          document.querySelectorAll(".scale-btn").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        });
+      });
+
+      document.getElementById("sharp-slider").addEventListener("input", (e) => {
+        studioSharpness = parseFloat(e.target.value);
+        document.getElementById("sharp-lbl").textContent = studioSharpness.toFixed(2);
+      });
+
+      document.getElementById("wipe-slider").addEventListener("input", (e) => {
+        wipeFrac = parseFloat(e.target.value) / 100.0;
+      });
+
+      function modeIdx() {
+        if (curMode === "none") return 0;
+        if (curMode === "sgsr") return 1;
+        if (curMode === "fsr1") return 2;
+        return 3;
+      }
+
+      async function ensureWebGpuStudio(sw, sh) {
+        if (idleCanvas) idleCanvas.style.display = "none";
+        if (!window.ChronoWebGpu) {
+          throw new Error("chronosr-webgpu.js failed to load.");
+        }
+        if (!gpuEngine || !gpuEngine.device) {
+          const eng = new window.ChronoWebGpu.ChronoWebGpuEngine();
+          const info = await eng.init();
+          gpuEngine = eng;
+          tierEl.textContent = `${info.deviceTier} · ${info.usesF16 ? "FP16" : "FP32"}`;
+          canvasCtx = canvas.getContext("webgpu");
+          if (info.deviceTier.includes("Mobile")) {
+            curMode = "sgsr";
+            document.querySelectorAll(".mode-btn").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === "sgsr")));
+            updateMeter();
+          }
+        }
+        const ow = Math.max(16, Math.round(sw * studioScale) & ~1);
+        const oh = Math.max(16, Math.round(sh * studioScale) & ~1);
+        if (canvas.width !== ow || canvas.height !== oh) {
+          canvas.width = ow;
+          canvas.height = oh;
+        }
+        canvasCtx.configure({
+          device: gpuEngine.device,
+          format: navigator.gpu.getPreferredCanvasFormat(),
+          alphaMode: "opaque",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        });
+        gpuEngine.ensureDims(sw, sh, ow, oh);
+        return { sw, sh, ow, oh };
+      }
+
+      async function runDemoLoop() {
+        activeAbort.stop = true;
+        const job = { stop: false };
+        activeAbort = job;
+        dlLink.style.display = "none";
+        try {
+          const { sw, sh, ow, oh } = await ensureWebGpuStudio(640, 360);
+          statusEl.textContent = `Running live WebGPU optical-flow (${sw}×${sh} → ${ow}×${oh}, mode=${curMode.toUpperCase()}). Drag wipe slider to compare.`;
+          const off = document.createElement("canvas");
+          off.width = sw;
+          off.height = sh;
+          const octx = off.getContext("2d");
+
+          let fIdx = 0;
+          window.ChronoWebGpu.drawSyntheticTestFrame(octx, sw, sh, fIdx++);
+          gpuEngine.uploadSlot(0, off);
+
+          while (!job.stop) {
+            const t0 = performance.now();
+            window.ChronoWebGpu.drawSyntheticTestFrame(octx, sw, sh, fIdx++);
+            gpuEngine.uploadSlot(1 - gpuEngine.res.slotPrev, off);
+            gpuEngine.estimateFlowPair();
+
+            // Pass B (t=0) then Pass A (t=0.5 interpolated)
+            gpuEngine.synthesizeToCanvas(canvasCtx, {
+              mode: modeIdx(),
+              tVal: 0.0,
+              isPassB: true,
+              sharpness: studioSharpness,
+              wipe: wipeFrac,
+              showWipe: true,
+            });
+            await new Promise((r) => setTimeout(r, 16));
+            if (job.stop) break;
+
+            gpuEngine.synthesizeToCanvas(canvasCtx, {
+              mode: modeIdx(),
+              tVal: 0.5,
+              isPassB: false,
+              sharpness: studioSharpness,
+              wipe: wipeFrac,
+              showWipe: true,
+            });
+            await gpuEngine.device.queue.onSubmittedWorkDone();
+            const dt = performance.now() - t0;
+            readoutEl.textContent = `${dt.toFixed(1)} ms / pair · ${(dt <= 33.3 ? "60 fps live" : (2000 / dt).toFixed(0) + " out fps")}`;
+            gpuEngine.advanceSlot();
+            await new Promise((r) => setTimeout(r, 16));
+          }
+        } catch (err) {
+          statusEl.textContent = `WebGPU Studio notice: ${err.message}`;
+          readoutEl.textContent = "WebGPU unavailable";
+        }
+      }
+
+      let loadedFile = null;
+      document.getElementById("file-input").addEventListener("change", async (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        loadedFile = f;
+        activeAbort.stop = true;
+        dlLink.style.display = "none";
+        const url = URL.createObjectURL(f);
+        const vid = document.createElement("video");
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.src = url;
+        await new Promise((res, rej) => {
+          vid.onloadedmetadata = res;
+          vid.onerror = () => rej(new Error("Could not decode video metadata."));
+        });
+        vid.currentTime = Math.min(0.1, vid.duration || 0);
+        await new Promise((r) => { vid.onseeked = r; });
+        try {
+          const sw = Math.min(vid.videoWidth, 1280) & ~1;
+          const sh = Math.round(vid.videoHeight * (sw / vid.videoWidth)) & ~1;
+          const off = document.createElement("canvas");
+          off.width = sw;
+          off.height = sh;
+          off.getContext("2d").drawImage(vid, 0, 0, sw, sh);
+          await ensureWebGpuStudio(sw, sh);
+          gpuEngine.uploadSlot(0, off);
+          gpuEngine.uploadSlot(1, off);
+          gpuEngine.estimateFlowPair();
+          gpuEngine.synthesizeToCanvas(canvasCtx, {
+            mode: modeIdx(),
+            tVal: 0.0,
+            isPassB: true,
+            sharpness: studioSharpness,
+            wipe: wipeFrac,
+            showWipe: true,
+          });
+          statusEl.textContent = `Loaded ${f.name} (${vid.videoWidth}×${vid.videoHeight}, ${(vid.duration || 0).toFixed(1)}s). Click Boost & Download 60fps to process via WebGPU + WebCodecs.`;
+          readoutEl.textContent = `Loaded ${sw}×${sh}`;
+        } catch (err) {
+          statusEl.textContent = `Preview failed: ${err.message}`;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      });
+
+      document.getElementById("demo-btn").addEventListener("click", runDemoLoop);
+      document.getElementById("stop-studio-btn").addEventListener("click", () => {
+        activeAbort.stop = true;
+        readoutEl.textContent = "Stopped";
+      });
+
+      document.getElementById("cam-btn").addEventListener("click", async () => {
+        activeAbort.stop = true;
+        const job = { stop: false };
+        activeAbort = job;
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
+          const vid = document.createElement("video");
+          vid.srcObject = stream;
+          vid.muted = true;
+          await vid.play();
+          const sw = Math.max(16, (vid.videoWidth || 640) & ~1);
+          const sh = Math.max(16, (vid.videoHeight || 360) & ~1);
+          await ensureWebGpuStudio(sw, sh);
+          statusEl.textContent = `Live Camera WebGPU pipeline running (${sw}×${sh} → 60fps ${curMode.toUpperCase()}).`;
+          gpuEngine.uploadSlot(0, vid);
+          while (!job.stop) {
+            const t0 = performance.now();
+            gpuEngine.uploadSlot(1 - gpuEngine.res.slotPrev, vid);
+            gpuEngine.estimateFlowPair();
+            gpuEngine.synthesizeToCanvas(canvasCtx, { mode: modeIdx(), tVal: 0.5, isPassB: false, sharpness: studioSharpness, wipe: wipeFrac, showWipe: true });
+            await gpuEngine.device.queue.onSubmittedWorkDone();
+            readoutEl.textContent = `${(performance.now() - t0).toFixed(1)} ms live cam`;
+            gpuEngine.advanceSlot();
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+          stream.getTracks().forEach((t) => t.stop());
+        } catch (err) {
+          statusEl.textContent = `Camera WebGPU unavailable: ${err.message}`;
+        }
+      });
+
+      document.getElementById("export-btn").addEventListener("click", async () => {
+        activeAbort.stop = true;
+        const job = { stop: false };
+        activeAbort = job;
+        dlLink.style.display = "none";
+        try {
+          if (!("VideoEncoder" in window) || !("VideoFrame" in window)) {
+            throw new Error("WebCodecs VideoEncoder is required for hardware WebM export in this browser.");
+          }
+          const inFps = 30;
+          const outFps = 60;
+          let sw = 640, sh = 360, totalPairs = 90;
+          let vid = null, off = null, octx = null, objUrl = null;
+          if (loadedFile) {
+            objUrl = URL.createObjectURL(loadedFile);
+            vid = document.createElement("video");
+            vid.muted = true;
+            vid.src = objUrl;
+            await new Promise((r) => { vid.onloadedmetadata = r; });
+            sw = Math.min(vid.videoWidth, 1280) & ~1;
+            sh = Math.round(vid.videoHeight * (sw / vid.videoWidth)) & ~1;
+            totalPairs = Math.min(Math.floor((vid.duration || 3) * inFps), 150);
+          }
+          off = document.createElement("canvas");
+          off.width = sw;
+          off.height = sh;
+          octx = off.getContext("2d");
+
+          const { ow, oh } = await ensureWebGpuStudio(sw, sh);
+          const candidates = [
+            { cfg: { codec: "vp09.00.41.08", width: ow, height: oh, bitrate: 6_000_000, framerate: outFps, hardwareAcceleration: "prefer-hardware" }, mux: "V_VP9" },
+            { cfg: { codec: "vp09.00.31.08", width: ow, height: oh, bitrate: 6_000_000, framerate: outFps, hardwareAcceleration: "prefer-hardware" }, mux: "V_VP9" },
+            { cfg: { codec: "vp09.00.41.08", width: ow, height: oh, bitrate: 6_000_000, framerate: outFps, hardwareAcceleration: "prefer-software" }, mux: "V_VP9" },
+            { cfg: { codec: "vp8", width: ow, height: oh, bitrate: 6_000_000, framerate: outFps, hardwareAcceleration: "no-preference" }, mux: "V_VP8" },
+          ];
+          let chosen = null;
+          for (const c of candidates) {
+            try {
+              const sup = await VideoEncoder.isConfigSupported(c.cfg);
+              if (sup.supported) { chosen = c; break; }
+            } catch (_) {}
+          }
+          if (!chosen) {
+            throw new Error(`No supported VP9/VP8 VideoEncoder configuration for ${ow}×${oh}.`);
+          }
+
+          const muxer = new window.ChronoWebGpu.WebMMuxer(ow, oh, outFps, chosen.mux);
+          let encoderErr = null;
+          const encoder = new VideoEncoder({
+            output: (chunk) => {
+              const buf = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(buf);
+              muxer.addChunk(buf, chunk.timestamp, chunk.type === "key");
+            },
+            error: (e) => {
+              encoderErr = e;
+              statusEl.textContent = `VideoEncoder error: ${e.message}`;
+            },
+          });
+          encoder.configure(chosen.cfg);
+
+          const grabFrame = async (idx) => {
+            if (vid) {
+              vid.currentTime = Math.min(idx / inFps, Math.max(0, vid.duration - 0.01));
+              await new Promise((r) => { vid.onseeked = r; });
+              octx.drawImage(vid, 0, 0, sw, sh);
+            } else {
+              window.ChronoWebGpu.drawSyntheticTestFrame(octx, sw, sh, idx);
+            }
+          };
+
+          await grabFrame(0);
+          gpuEngine.uploadSlot(0, off);
+          const durUs = Math.round(1_000_000 / outFps);
+          let outIdx = 0;
+
+          for (let p = 0; p < totalPairs && !job.stop; p++) {
+            await grabFrame(p + 1);
+            gpuEngine.uploadSlot(1 - gpuEngine.res.slotPrev, off);
+            gpuEngine.estimateFlowPair();
+
+            for (const [isB, tVal] of [[true, 0.0], [false, 0.5]]) {
+              if (encoderErr || encoder.state === "closed") {
+                throw new Error(encoderErr ? encoderErr.message : "VideoEncoder closed during encode");
+              }
+              gpuEngine.synthesizeToCanvas(canvasCtx, {
+                mode: modeIdx(),
+                tVal,
+                isPassB: isB,
+                sharpness: studioSharpness,
+                wipe: 0,
+                showWipe: false,
+              });
+              await gpuEngine.device.queue.onSubmittedWorkDone();
+              const vf = new VideoFrame(canvas, { timestamp: outIdx * durUs, duration: durUs });
+              encoder.encode(vf, { keyFrame: outIdx % 60 === 0 });
+              vf.close(); // Strict mobile/browser VRAM cleanup
+              outIdx++;
+              if (encoder.encodeQueueSize > 8) {
+                await encoder.flush();
+              }
+            }
+            gpuEngine.advanceSlot();
+            if (p % 5 === 0) {
+              statusEl.textContent = `WebGPU + WebCodecs encoding (${chosen.mux}): ${Math.round(((p + 1) / totalPairs) * 100)}% (${outIdx} frames)`;
+              readoutEl.textContent = `${p + 1}/${totalPairs} pairs`;
+            }
+          }
+
+          if (encoderErr) throw new Error(encoderErr.message);
+          await encoder.flush();
+          if (encoder.state !== "closed") encoder.close();
+          if (objUrl) URL.revokeObjectURL(objUrl);
+
+          if (!job.stop) {
+            const blob = muxer.finishBlob();
+            dlLink.href = URL.createObjectURL(blob);
+            dlLink.style.display = "inline-flex";
+            statusEl.textContent = `Finished ${outIdx} frames @ 60fps (${ow}×${oh}, ${(blob.size / (1024 * 1024)).toFixed(2)} MB WebM).`;
+            readoutEl.textContent = "Export complete";
+          }
+        } catch (err) {
+          statusEl.textContent = `Export failed: ${err.message}`;
+        }
+      });
+
       // Progressive reveal strictly for below-the-fold sections already past/entering viewport
       if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches && "IntersectionObserver" in window) {
         const els = document.querySelectorAll(".reveal");
@@ -877,10 +1321,10 @@
               io.unobserve(entry.target);
             }
           });
-        }, { threshold: 0.05 });
+        }, { threshold: 0.01, rootMargin: "180px 0px" });
         els.forEach((el) => {
           const r = el.getBoundingClientRect();
-          if (r.top > window.innerHeight * 0.95) {
+          if (r.top > window.innerHeight + 180) {
             el.classList.add("pre");
             io.observe(el);
           }

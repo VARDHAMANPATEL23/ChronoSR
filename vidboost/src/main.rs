@@ -1,8 +1,8 @@
-//! vidboost v2.5 CLI wrapper over the `vidboost` library crate.
+//! vidboost v3.0 CLI wrapper over the `vidboost` library crate.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use vidboost::{parse_cli_args, print_usage, run_pipeline, CliParseOutcome};
+use vidboost::{parse_cli_args, print_probe_report, print_usage, run_pipeline, CliParseOutcome};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -10,6 +10,10 @@ fn main() {
         Ok(CliParseOutcome::Help) => {
             print_usage();
             std::process::exit(2);
+        }
+        Ok(CliParseOutcome::Probe) => {
+            print_probe_report();
+            std::process::exit(0);
         }
         Ok(CliParseOutcome::Config(cfg)) => *cfg,
         Err(e) => {

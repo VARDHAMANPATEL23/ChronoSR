@@ -1,8 +1,8 @@
 [package]
 name = "vidboost-gui"
-version = "2.9.0"
+version = "3.0.0"
 edition = "2021"
-description = "Cross-platform responsive GUI for ChronoSR / vidboost v2.9"
+description = "Cross-platform responsive GUI for ChronoSR / vidboost v3.0"
 
 [dependencies]
 vidboost = { path = "../vidboost" }

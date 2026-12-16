@@ -10,8 +10,8 @@ use vidboost::gpu::GpuPassTimings;
 use vidboost::upscale::UpscaleMode;
 use vidboost::{
     check_ffmpeg, default_encoder, default_output_for_input, format_duration, list_live_formats,
-    probe_gpu, probe_media, resolve_output_dims_and_mode, run_pipeline, Backend, Cfg, Encoder,
-    GpuSummary, LiveFormat, MediaInfo, ProgressEvent,
+    probe_gpu, probe_media, recommend_hardware_preset, resolve_output_dims_and_mode, run_pipeline,
+    Backend, Cfg, Encoder, GpuSummary, LiveFormat, MediaInfo, ProgressEvent,
 };
 
 // Brand kit tonal palette (aligned with assets/brand/chronosr_brandkit.jpg)
@@ -32,7 +32,7 @@ const STATUS_RED: Color32 = Color32::from_rgb(248, 113, 113);  // #F87171
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ChronoSR · vidboost v2.9")
+            .with_title("ChronoSR · vidboost v3.0")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([360.0, 560.0])
             .with_drag_and_drop(true),
@@ -319,7 +319,7 @@ impl ChronoGui {
             last_gpu_timings: None,
             last_output_produced: None,
             last_error: None,
-            logs: vec!["ChronoSR v2.9 studio ready. Drop or browse a video clip to begin.".into()],
+            logs: vec!["ChronoSR v3.0 studio ready. Drop or browse a video clip to begin.".into()],
         }
     }
 
@@ -905,7 +905,7 @@ impl ChronoGui {
                     .color(TEXT_PRIMARY),
             );
             ui.label(
-                RichText::new("v2.9")
+                RichText::new("v3.0")
                     .size(12.5)
                     .strong()
                     .color(ACCENT_CYAN),
@@ -1284,8 +1284,36 @@ impl ChronoGui {
                 section_heading(
                     ui,
                     "Compute API & Hardware Encoding",
-                    "Native GPU compute · Ready for v3.0 WebGPU & mobile hardware targets",
+                    "Native GPU compute · Auto-tuned by device capability tier",
                 );
+
+                ui.horizontal_wrapped(|ui| {
+                    let gpu_ref = self.gpu_status.as_ref().and_then(|r| r.as_ref().ok());
+                    let tier_label = gpu_ref.map_or("CPU Fallback", |g| g.device_tier.as_str());
+                    status_chip(ui, tier_label, ACCENT_CYAN, SURFACE_CTRL);
+                    if ui.button("Auto-Tune Hardware").clicked() {
+                        let rec = recommend_hardware_preset(gpu_ref, default_encoder());
+                        self.backend = rec.backend;
+                        self.upscale = rec.upscale;
+                        self.encoder = rec.encoder;
+                        self.hwdecode = rec.hwdecode;
+                        self.workers_auto = false;
+                        self.workers = rec.workers;
+                        self.push_log(format!(
+                            "Auto-tuned ({}): backend={}, upscale={}, encoder={}, hwdecode={}, workers={}",
+                            rec.tier.as_str(),
+                            rec.backend.as_str(),
+                            rec.upscale.as_str(),
+                            rec.encoder.as_str(),
+                            rec.hwdecode,
+                            rec.workers
+                        ));
+                    }
+                    if ui.button("Open WebGPU Studio").clicked() {
+                        open_web_studio();
+                    }
+                });
+                ui.add_space(6.0);
 
                 let cols = if compact_fields { 1 } else { 2 };
                 egui::Grid::new("enc_grid")
@@ -1981,4 +2009,20 @@ fn open_containing_folder(path: &Path) {
     let _ = Command::new("explorer").arg(dir).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = Command::new("xdg-open").arg(dir).spawn();
+}
+
+fn open_web_studio() {
+    let candidates = [
+        PathBuf::from("web/index.html"),
+        PathBuf::from("../web/index.html"),
+    ];
+    if let Some(p) = candidates.into_iter().find(|p| p.exists()) {
+        let abs = std::fs::canonicalize(&p).unwrap_or(p);
+        #[cfg(target_os = "macos")]
+        let _ = Command::new("open").arg(&abs).spawn();
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("cmd").args(["/C", "start", "", &abs.to_string_lossy()]).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = Command::new("xdg-open").arg(&abs).spawn();
+    }
 }
