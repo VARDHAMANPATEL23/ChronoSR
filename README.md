@@ -16,19 +16,24 @@ Cross-platform **60 fps optical-flow frame generation**, **super-resolution** (`
 
 ## Quick Start
 
-### 1. Browser Studio (No Install Required)
+### 1. Browser Studio & Installable App (PWA — Android, iOS, Desktop)
 
-Open [web/index.html](web/index.html) directly in a WebGPU-enabled browser (Chrome/Edge 113+ desktop or Android Chrome/Safari with WebGPU enabled), or serve `web/` locally:
+ChronoSR's WebGPU Studio includes a Progressive Web App setup (`web/manifest.webmanifest` + `web/sw.js`) so you can run it in a browser or install it as a standalone offline-capable app on **Android, iPhone/iPad, macOS, Windows, and Linux**.
+
+Run locally over HTTP:
 
 ```bash
 python3 -m http.server 8080 --directory web
 # Open http://localhost:8080
 ```
 
+Or enable **GitHub Pages** (`Settings → Pages → Source: GitHub Actions`) using [.github/workflows/pages.yml](.github/workflows/pages.yml) to publish `web/` over HTTPS for mobile installation.
+
 Inside the browser Studio:
-1. Click **Probe Hardware APIs** to inspect your browser's WebGPU adapter, `shader-f16` support, and `VideoEncoder` support.
-2. Under **Run ChronoSR right inside your browser**, click **Pick Video File**, **Run Demo Motion**, or **Live Camera**.
-3. Drag the **Before / After Wipe** slider to compare input vs. interpolated/upscaled output, or click **Boost & Download 60fps** to render and save a `chronosr_boosted_60fps.webm` locally without uploading your video.
+1. Click **Install App** (or use **Share → Add to Home Screen** on iOS Safari / **Install app** in Android Chrome or Edge/Chrome desktop).
+2. Click **Probe Hardware APIs** to inspect your browser's WebGPU adapter, `shader-f16` support, and `VideoEncoder` support.
+3. Under **Run ChronoSR right inside your browser**, click **Pick Video File**, **Run Demo Motion**, or **Live Camera**.
+4. Drag the **Before / After Wipe** slider to compare input vs. interpolated/upscaled output, or click **Boost & Download 60fps** to render and save `chronosr_boosted_60fps.webm` locally without uploading your video.
 
 ---
 

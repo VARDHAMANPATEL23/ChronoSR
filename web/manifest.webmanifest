@@ -1,0 +1,27 @@
+{
+  "id": "./",
+  "name": "ChronoSR — 60fps WebGPU Studio",
+  "short_name": "ChronoSR",
+  "description": "Zero-upload 60 fps optical-flow frame generation and SGSR/FSR1/TSR super-resolution powered by WebGPU and WebCodecs.",
+  "start_url": "./index.html#studio",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B0E14",
+  "theme_color": "#0B0E14",
+  "categories": ["multimedia", "video", "utilities"],
+  "icons": [
+    {
+      "src": "./assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

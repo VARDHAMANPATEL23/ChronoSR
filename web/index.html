@@ -2,8 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>ChronoSR — Hardware Optical-Flow Frame Generation &amp; Super-Resolution</title>
+  <meta name="theme-color" content="#0B0E14">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="ChronoSR">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/icon-180.png">
   <style>
     :root {
       --bg-abyss: #0B0E14;
@@ -587,7 +595,9 @@
           <div class="hero-actions">
             <a class="btn-primary" href="#studio">Open Browser GPU Studio</a>
             <button id="probe-btn" class="btn-secondary" type="button">Probe Hardware APIs</button>
+            <button id="install-app-btn" class="btn-secondary" type="button">Install App</button>
           </div>
+          <p id="install-hint" class="lead" style="display: none; font-size: 0.92rem; margin-top: 12px; color: var(--accent-cyan);"></p>
           <figure class="hero-figure">
             <img src="./assets/chronosr_web_desktop.jpg" alt="ChronoSR Studio desktop and browser workstation interface concept">
             <figcaption>ChronoSR Studio workstation concept: split-frame comparison, optical-flow overlay, and 33.3 ms stage budget.</figcaption>
@@ -1310,6 +1320,64 @@
           statusEl.textContent = `Export failed: ${err.message}`;
         }
       });
+
+      // PWA install + offline Service Worker (active on HTTPS / localhost, skipped on file://)
+      const installBtn = document.getElementById("install-app-btn");
+      const installHint = document.getElementById("install-hint");
+      let deferredInstallPrompt = null;
+      const isStandalone = window.matchMedia("(display-mode: standalone)").matches || Boolean(window.navigator.standalone);
+      if (isStandalone && installBtn) {
+        installBtn.textContent = "Installed as App";
+        installBtn.disabled = true;
+      }
+
+      window.addEventListener("beforeinstallprompt", (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        if (installBtn && !isStandalone) {
+          installBtn.textContent = "Install App";
+        }
+      });
+
+      window.addEventListener("appinstalled", () => {
+        deferredInstallPrompt = null;
+        if (installBtn) {
+          installBtn.textContent = "Installed as App";
+          installBtn.disabled = true;
+        }
+        if (installHint) installHint.style.display = "none";
+      });
+
+      if (installBtn) {
+        installBtn.addEventListener("click", async () => {
+          if (deferredInstallPrompt) {
+            try {
+              await deferredInstallPrompt.prompt();
+              await deferredInstallPrompt.userChoice;
+              deferredInstallPrompt = null;
+              return;
+            } catch (_) {
+              deferredInstallPrompt = null;
+            }
+          }
+          const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+            (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+          if (installHint) {
+            installHint.style.display = "block";
+            if (window.location.protocol === "file:") {
+              installHint.textContent = "Serve web/ over HTTPS or localhost (for example GitHub Pages) to install ChronoSR as a standalone mobile/desktop app.";
+            } else if (isIos) {
+              installHint.textContent = "On iPhone or iPad Safari, tap Share then choose \"Add to Home Screen\" to install ChronoSR as an app.";
+            } else {
+              installHint.textContent = "Use your browser menu -> Install ChronoSR (or \"Add to Home screen\" on Android Chrome) to launch it standalone.";
+            }
+          }
+        });
+      }
+
+      if ("serviceWorker" in navigator && (window.location.protocol === "https:" || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")) {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+      }
 
       // Progressive reveal strictly for below-the-fold sections already past/entering viewport
       if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches && "IntersectionObserver" in window) {
