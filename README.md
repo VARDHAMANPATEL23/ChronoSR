@@ -18,16 +18,15 @@ Cross-platform **60 fps optical-flow frame generation**, **super-resolution** (`
 
 ### 1. Browser Studio & Installable App (PWA — Android, iOS, Desktop)
 
-ChronoSR's WebGPU Studio includes a Progressive Web App setup (`web/manifest.webmanifest` + `web/sw.js`) so you can run it in a browser or install it as a standalone offline-capable app on **Android, iPhone/iPad, macOS, Windows, and Linux**.
+ChronoSR's WebGPU Studio includes a Progressive Web App setup (`web/manifest.webmanifest` + `web/sw.js` + [web/vercel.json](web/vercel.json)) so you can run it immediately in a browser or install it as a standalone offline-capable app on **Android, iPhone/iPad, macOS, Windows, and Linux**.
 
-Run locally over HTTP:
+- **Live Hosted App:** [https://chronosr.vercel.app/](https://chronosr.vercel.app/)
+- Or run locally over HTTP:
 
 ```bash
 python3 -m http.server 8080 --directory web
 # Open http://localhost:8080
 ```
-
-Or enable **GitHub Pages** (`Settings → Pages → Source: GitHub Actions`) using [.github/workflows/pages.yml](.github/workflows/pages.yml) to publish `web/` over HTTPS for mobile installation.
 
 Inside the browser Studio:
 1. Click **Install App** (or use **Share → Add to Home Screen** on iOS Safari / **Install app** in Android Chrome or Edge/Chrome desktop).

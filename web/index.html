@@ -1365,7 +1365,7 @@
           if (installHint) {
             installHint.style.display = "block";
             if (window.location.protocol === "file:") {
-              installHint.textContent = "Serve web/ over HTTPS or localhost (for example GitHub Pages) to install ChronoSR as a standalone mobile/desktop app.";
+              installHint.textContent = "Open https://chronosr.vercel.app (or serve web/ over localhost/HTTPS) to install ChronoSR as a standalone mobile/desktop app.";
             } else if (isIos) {
               installHint.textContent = "On iPhone or iPad Safari, tap Share then choose \"Add to Home Screen\" to install ChronoSR as an app.";
             } else {
