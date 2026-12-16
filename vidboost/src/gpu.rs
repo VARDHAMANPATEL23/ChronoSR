@@ -1,15 +1,16 @@
-//! Vulkan/Metal GPU compute optical flow, interpolation, and spatial upscaling engine (v2.0):
-//!   1. Native NV12 ping-pong textures (`R8Unorm` Y + `Rg8Unorm` UV), zero per-frame allocations
-//!   2. 4-level Luma-only pyramid (`1/1 -> 1/2 -> 1/4 -> 1/8`) computed only for incoming frame slot
-//!   3. Hard Scene-Cut Gate on 1/8 Luma level (MAD + 16-bin Luma histogram diff)
-//!   4. 5x5 24-bit Census Transform (`R32Uint`) with workgroup-tiled loads + `countOneBits` Hamming cost
-//!   5. Coarse-to-fine Bidirectional Flow (`F_0to1`, `F_1to0`) solved up to 1/2 resolution (`L1`)
-//!      with parabolic sub-pixel polish, stored in `Rg16Float` (or `Rgba16Float` fallback)
-//!   6. Split GPU command submissions (<= ~4 ms each) to prevent desktop compositor starvation / OS freeze
-//!   7. Fused Warp + Joint-Bilateral Flow Upsample + Forward-Backward Occlusion Mask + 4x4 Static HUD Lock
-//!      + optional FSR 1.0 EASU & CAS sharpening writing directly into a packed NV12 output buffer
+//! Vulkan/Metal GPU compute optical flow, framegen, and super-resolution engine (v2.5):
+//!   1. Core rule: Ingest, 4-level Luma pyramid, and bidirectional flow ALWAYS run at input resolution (`in_w x in_h`)
+//!   2. 4x-packed 3x3 Census (`R32Uint`) + L3->L1 bidirectional & midpoint flow (`Rg16Float`, `f16` enabled)
+//!   3. Dual-resolution GPU layout: low-res input ring + high-res output (`out_w x out_h`) + TSR ping-pong history
+//!   4. Unified Pass A (t < 1.0) & Pass B (original frame) supporting 4 upscale modes:
+//!      - `none`: standard framegen / bilinear fallback
+//!      - `sgsr`: Qualcomm SGSR v1 single-pass 12-tap edge-directed spatial upscaling + contrast sharpen
+//!      - `fsr1`: AMD FSR 1.0 EASU 12-tap elliptical Lanczos-2 + 5-tap RCAS sharpening pass
+//!      - `tsr`: Flow-guided Temporal Super-Resolution (5-tap Catmull-Rom + 3x3 YCoCg clamping + occlusion/HUD/cut guards)
+//!   5. Split command submissions + optional hardware `TIMESTAMP_QUERY` per-pass GPU timings
 
 use crate::interp::{nv12_size, Frame};
+use crate::upscale::UpscaleMode;
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -59,27 +60,67 @@ struct WarpParams {
     bw1: u32,
     bh1: u32,
     t_val: f32,
-    upscale: u32,
+    dt_hist: f32,
+    mode: u32,
+    is_pass_b: u32,
+    hist_valid: u32,
+    sharpness: f32,
     scale_x: f32,
     scale_y: f32,
     inv_sw: f32,
     inv_sh: f32,
     inv_scw: f32,
     inv_sch: f32,
+    inv_ow: f32,
+    inv_oh: f32,
     uv_byte_off: u32,
     total_nv12_u32: u32,
+    write_hi_y: u32,
+    _pad0: u32,
 }
 
-fn build_shader_source(body: &str, use_f16: bool, pyr_fmt: &str, flow_fmt: &str) -> String {
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct RcasParams {
+    ow: u32,
+    oh: u32,
+    total_y_u32: u32,
+    sharpness: f32,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct GpuPassTimings {
+    pub prep_ms: f64,
+    pub flow_fwd_ms: f64,
+    pub flow_bwd_ms: f64,
+    pub warp_a_ms: f64,
+    pub warp_b_ms: f64,
+    pub rcas_ms: f64,
+    pub max_single_pass_ms: f64,
+    pub warp_a_samples: u64,
+    pub warp_b_samples: u64,
+    pub samples: u64,
+}
+
+fn build_shader_source(
+    body: &str,
+    use_f16: bool,
+    pyr_fmt: &str,
+    flow_fmt: &str,
+    hist_y_fmt: &str,
+    hist_uv_fmt: &str,
+) -> String {
     let mut s = String::with_capacity(body.len() + 256);
     if use_f16 {
-        s.push_str("enable f16;\nalias flt = f16;\nalias vec2f = vec2<f16>;\nalias vec4f = vec4<f16>;\n");
+        s.push_str("enable f16;\nalias flt = f16;\nalias vec2f = vec2<f16>;\nalias vec3f = vec3<f16>;\nalias vec4f = vec4<f16>;\n");
     } else {
-        s.push_str("alias flt = f32;\nalias vec2f = vec2<f32>;\nalias vec4f = vec4<f32>;\n");
+        s.push_str("alias flt = f32;\nalias vec2f = vec2<f32>;\nalias vec3f = vec3<f32>;\nalias vec4f = vec4<f32>;\n");
     }
     let replaced = body
         .replace("__PYR_FMT__", pyr_fmt)
-        .replace("__FLOW_FMT__", flow_fmt);
+        .replace("__FLOW_FMT__", flow_fmt)
+        .replace("__HIST_Y_FMT__", hist_y_fmt)
+        .replace("__HIST_UV_FMT__", hist_uv_fmt);
     s.push_str(&replaced);
     s
 }
@@ -101,7 +142,7 @@ struct DownParams {
 @group(0) @binding(2) var samp_lin: sampler;
 @group(0) @binding(3) var dst_pyr: texture_storage_2d<__PYR_FMT__, write>;
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(8, 8, 1)
 fn down2_pyr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let y = gid.y;
@@ -129,39 +170,39 @@ struct DownParams {
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var dst_cen: texture_storage_2d<r32uint, write>;
 
-var<workgroup> sh_y: array<f32, 660>;
+var<workgroup> sh_y: array<f32, 340>;
 
-// Packs 4 horizontal 3x3 (8-bit) Census codes into a single R32Uint texel (64x8 pixels per workgroup)
-@compute @workgroup_size(16, 8, 1)
+// Packs 4 horizontal 3x3 (8-bit) Census codes into a single R32Uint texel (32x8 pixels per workgroup)
+@compute @workgroup_size(8, 8, 1)
 fn census_3x3_packed(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid2: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    let base_x = i32(wid.x * 64u);
+    let base_x = i32(wid.x * 32u);
     let base_y = i32(wid.y * 8u);
     let wi = i32(dp.dw);
     let hi = i32(dp.dh);
 
-    for (var k: u32 = lid; k < 660u; k = k + 128u) {
-        let sx = i32(k % 66u);
-        let sy = i32(k / 66u);
+    for (var k: u32 = lid; k < 340u; k = k + 64u) {
+        let sx = i32(k % 34u);
+        let sy = i32(k / 34u);
         let gx = clamp(base_x - 1 + sx, 0, wi - 1);
         let gy = clamp(base_y - 1 + sy, 0, hi - 1);
         sh_y[k] = textureLoad(src_tex, vec2<i32>(gx, gy), 0).r;
     }
     workgroupBarrier();
 
-    let gx4 = wid.x * 16u + lid2.x;
+    let gx4 = wid.x * 8u + lid2.x;
     let y = wid.y * 8u + lid2.y;
     let pw = (dp.dw + 3u) >> 2u;
     if (gx4 >= pw || y >= dp.dh) { return; }
 
     let cy = lid2.y + 1u;
-    let r_m = (cy - 1u) * 66u;
-    let r_0 = cy * 66u;
-    let r_p = (cy + 1u) * 66u;
-    let dz = 1.0 / 255.0;
+    let r_m = (cy - 1u) * 34u;
+    let r_0 = cy * 34u;
+    let r_p = (cy + 1u) * 34u;
+    let dz = 2.0 / 255.0;
 
     var packed: u32 = 0u;
     for (var p: u32 = 0u; p < 4u; p = p + 1u) {
@@ -276,6 +317,41 @@ struct DirParams {
 @group(0) @binding(3) var prev_flow: texture_2d<f32>;
 @group(0) @binding(4) var flow_out: texture_storage_2d<__FLOW_FMT__, write>;
 @group(0) @binding(5) var<storage, read> cut_flag: array<u32>;
+@group(0) @binding(6) var pyr_a: texture_2d<f32>;
+@group(0) @binding(7) var pyr_b: texture_2d<f32>;
+@group(0) @binding(8) var samp_lin: sampler;
+
+fn load_pyr_quad_a(bx: i32, by: i32) -> vec4<f32> {
+    let inv_w = 1.0 / f32(p.w);
+    let inv_h = 1.0 / f32(p.h);
+    let x0 = (f32(bx) + 1.0) * inv_w;
+    let x1 = (f32(bx) + 3.0) * inv_w;
+    let y0 = (f32(by) + 1.0) * inv_h;
+    let y1 = (f32(by) + 3.0) * inv_h;
+    return vec4<f32>(
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(x0, y0), 0.0).r,
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(x1, y0), 0.0).r,
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(x0, y1), 0.0).r,
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(x1, y1), 0.0).r,
+    );
+}
+
+fn luma_sad_cost(qa: vec4<f32>, b0x: i32, b0y: i32) -> u32 {
+    let inv_w = 1.0 / f32(p.w);
+    let inv_h = 1.0 / f32(p.h);
+    let x0 = (f32(b0x) + 1.0) * inv_w;
+    let x1 = (f32(b0x) + 3.0) * inv_w;
+    let y0 = (f32(b0y) + 1.0) * inv_h;
+    let y1 = (f32(b0y) + 3.0) * inv_h;
+    let qb = vec4<f32>(
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(x0, y0), 0.0).r,
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(x1, y0), 0.0).r,
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(x0, y1), 0.0).r,
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(x1, y1), 0.0).r,
+    );
+    let d = abs(qa - qb);
+    return u32((d.x + d.y + d.z + d.w) * 96.0);
+}
 
 fn load_cen_a_4x4(bx: i32, by: i32) -> array<u32, 4> {
     var a: array<u32, 4>;
@@ -339,10 +415,10 @@ fn median4(a: vec2<i32>, b: vec2<i32>, c: vec2<i32>, d: vec2<i32>) -> vec2<i32> 
     return vec2<i32>((xs[1] + xs[2]) / 2, (ys[1] + ys[2]) / 2);
 }
 
-fn reg_cost(ham: u32, v: vec2<i32>, med: vec2<i32>) -> u32 {
+fn reg_cost(ham: u32, sad: u32, v: vec2<i32>, med: vec2<i32>) -> u32 {
     if (ham == 0xffffffffu) { return 0xffffffffu; }
     let sm = p.lambda * u32(abs(v.x - med.x) + abs(v.y - med.y));
-    return ham + sm;
+    return ham + sad + sm;
 }
 
 fn load_flow_i(x: i32, y: i32) -> vec2<i32> {
@@ -370,13 +446,17 @@ fn coarse_l3(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
     let bx = bxi * 4;
     let by = byi * 4;
     var a_blk = load_cen_a_4x4(bx, by);
+    let qa = load_pyr_quad_a(bx, by);
 
     var best_cost: u32 = 0xffffffffu;
     var best_vx: i32 = 0;
     var best_vy: i32 = 0;
 
     if (lid == 0u) {
-        best_cost = hamming_4x4(&a_blk, bx, by, 0, 0);
+        let h0 = hamming_4x4(&a_blk, bx, by, 0, 0);
+        if (h0 != 0xffffffffu) {
+            best_cost = h0 + luma_sad_cost(qa, bx, by);
+        }
     }
 
     let r = p.range;
@@ -388,8 +468,9 @@ fn coarse_l3(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
         if (vx == 0 && vy == 0) { continue; }
         let s = hamming_4x4(&a_blk, bx, by, vx, vy);
         if (s != 0xffffffffu) {
+            let sad = luma_sad_cost(qa, bx + vx, by + vy);
             let pen = 2u * u32(abs(vx) + abs(vy));
-            let c = s + pen;
+            let c = s + sad + pen;
             if (c < best_cost) {
                 best_cost = c;
                 best_vx = vx;
@@ -418,7 +499,7 @@ fn coarse_l3(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
     }
 }
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(8, 8, 1)
 fn refine_up(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bi = gid.x;
     let bj = gid.y;
@@ -431,6 +512,7 @@ fn refine_up(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bx = i32(bi * 4u);
     let by = i32(bj * 4u);
     var a_blk = load_cen_a_4x4(bx, by);
+    let qa = load_pyr_quad_a(bx, by);
 
     let pi = min(i32(bi / 2u), i32(p.pbw) - 1);
     let pj = min(i32(bj / 2u), i32(p.pbh) - 1);
@@ -456,7 +538,8 @@ fn refine_up(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (all(cand == cands[m])) { dup = true; break; }
         }
         if (dup) { continue; }
-        let c = reg_cost(hamming_4x4(&a_blk, bx, by, cand.x, cand.y), cand, med);
+        let h = hamming_4x4(&a_blk, bx, by, cand.x, cand.y);
+        let c = reg_cost(h, select(0u, luma_sad_cost(qa, bx + cand.x, by + cand.y), h != 0xffffffffu), cand, med);
         if (c < best_cost) {
             best_cost = c;
             best = cand;
@@ -469,7 +552,8 @@ fn refine_up(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     for (var k: u32 = 0u; k < 4u; k = k + 1u) {
         let v = seed + cross2[k];
-        let c = reg_cost(hamming_4x4(&a_blk, bx, by, v.x, v.y), v, med);
+        let h = hamming_4x4(&a_blk, bx, by, v.x, v.y);
+        let c = reg_cost(h, select(0u, luma_sad_cost(qa, bx + v.x, by + v.y), h != 0xffffffffu), v, med);
         if (c < best_cost) {
             best_cost = c;
             best = v;
@@ -481,7 +565,8 @@ fn refine_up(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     for (var k: u32 = 0u; k < 4u; k = k + 1u) {
         let v = seed1 + cross1[k];
-        let c = reg_cost(hamming_4x4(&a_blk, bx, by, v.x, v.y), v, med);
+        let h = hamming_4x4(&a_blk, bx, by, v.x, v.y);
+        let c = reg_cost(h, select(0u, luma_sad_cost(qa, bx + v.x, by + v.y), h != 0xffffffffu), v, med);
         if (c < best_cost) {
             best_cost = c;
             best = v;
@@ -490,7 +575,7 @@ fn refine_up(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(flow_out, vec2<i32>(i32(bi), i32(bj)), vec4<f32>(f32(best.x), f32(best.y), 0.0, 1.0));
 }
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(8, 8, 1)
 fn refine_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bi = gid.x;
     let bj = gid.y;
@@ -505,6 +590,7 @@ fn refine_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bx = bxi * 4;
     let by = byi * 4;
     var a_blk = load_cen_a_4x4(bx, by);
+    let qa = load_pyr_quad_a(bx, by);
 
     let im = max(bxi - 1, 0);
     let ip = min(bxi + 1, i32(p.bw) - 1);
@@ -519,7 +605,8 @@ fn refine_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let med = median4(vn, vs, vw, ve);
 
     var best = c0;
-    var best_cost = reg_cost(hamming_4x4(&a_blk, bx, by, c0.x, c0.y), c0, med);
+    let h_c0 = hamming_4x4(&a_blk, bx, by, c0.x, c0.y);
+    var best_cost = reg_cost(h_c0, select(0u, luma_sad_cost(qa, bx + c0.x, by + c0.y), h_c0 != 0xffffffffu), c0, med);
     var cands = array<vec2<i32>, 5>(vn, vs, vw, ve, vec2<i32>(0, 0));
     for (var k: u32 = 0u; k < 5u; k = k + 1u) {
         let cand = cands[k];
@@ -530,7 +617,8 @@ fn refine_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         if (dup) { continue; }
-        let c = reg_cost(hamming_4x4(&a_blk, bx, by, cand.x, cand.y), cand, med);
+        let h = hamming_4x4(&a_blk, bx, by, cand.x, cand.y);
+        let c = reg_cost(h, select(0u, luma_sad_cost(qa, bx + cand.x, by + cand.y), h != 0xffffffffu), cand, med);
         if (c < best_cost) {
             best_cost = c;
             best = cand;
@@ -543,67 +631,14 @@ fn refine_jacobi(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     for (var k: u32 = 0u; k < 4u; k = k + 1u) {
         let v = seed + cross1[k];
-        let c = reg_cost(hamming_4x4(&a_blk, bx, by, v.x, v.y), v, med);
+        let h = hamming_4x4(&a_blk, bx, by, v.x, v.y);
+        let c = reg_cost(h, select(0u, luma_sad_cost(qa, bx + v.x, by + v.y), h != 0xffffffffu), v, med);
         if (c < best_cost) {
             best_cost = c;
             best = v;
         }
     }
     textureStore(flow_out, vec2<i32>(bxi, byi), vec4<f32>(f32(best.x), f32(best.y), 0.0, 1.0));
-}
-
-@compute @workgroup_size(16, 8, 1)
-fn subpixel_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let bi = gid.x;
-    let bj = gid.y;
-    if (bi >= p.bw || bj >= p.bh) { return; }
-    let bxi = i32(bi);
-    let byi = i32(bj);
-    if (cut_flag[0] != 0u) {
-        textureStore(flow_out, vec2<i32>(bxi, byi), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        return;
-    }
-
-    let v = load_flow_i(bxi, byi);
-    if (v.x == 0 && v.y == 0) {
-        textureStore(flow_out, vec2<i32>(bxi, byi), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        return;
-    }
-
-    let bx = bxi * 4;
-    let by = byi * 4;
-    var a_blk = load_cen_a_4x4(bx, by);
-
-    let c0 = hamming_4x4(&a_blk, bx, by, v.x, v.y);
-    if (c0 == 0xffffffffu) {
-        textureStore(flow_out, vec2<i32>(bxi, byi), vec4<f32>(f32(v.x), f32(v.y), 0.0, 1.0));
-        return;
-    }
-
-    let cl = hamming_4x4(&a_blk, bx, by, v.x - 1, v.y);
-    let cr = hamming_4x4(&a_blk, bx, by, v.x + 1, v.y);
-    let cu = hamming_4x4(&a_blk, bx, by, v.x, v.y - 1);
-    let cd = hamming_4x4(&a_blk, bx, by, v.x, v.y + 1);
-
-    var dx: f32 = 0.0;
-    if (cl != 0xffffffffu && cr != 0xffffffffu && cl >= c0 && cr >= c0) {
-        let denom = f32(cl + cr) - 2.0 * f32(c0);
-        if (denom > 1.0) {
-            dx = clamp(0.5 * f32(i32(cl) - i32(cr)) / denom, -0.5, 0.5);
-        }
-    }
-    var dy: f32 = 0.0;
-    if (cu != 0xffffffffu && cd != 0xffffffffu && cu >= c0 && cd >= c0) {
-        let denom = f32(cu + cd) - 2.0 * f32(c0);
-        if (denom > 1.0) {
-            dy = clamp(0.5 * f32(i32(cu) - i32(cd)) / denom, -0.5, 0.5);
-        }
-    }
-    textureStore(
-        flow_out,
-        vec2<i32>(bxi, byi),
-        vec4<f32>(f32(v.x) + dx, f32(v.y) + dy, 0.0, 1.0)
-    );
 }
 "#;
 
@@ -627,6 +662,9 @@ struct DirParams {
 @group(0) @binding(5) var mid_in: texture_2d<f32>;
 @group(0) @binding(6) var mid_out: texture_storage_2d<__FLOW_FMT__, write>;
 @group(0) @binding(7) var<storage, read> cut_flag: array<u32>;
+@group(0) @binding(8) var pyr_a: texture_2d<f32>;
+@group(0) @binding(9) var pyr_b: texture_2d<f32>;
+@group(0) @binding(10) var samp_lin: sampler;
 
 fn floor_div2(v: i32) -> i32 {
     return select(v / 2, (v - 1) / 2, (v < 0) && ((v & 1) != 0));
@@ -641,6 +679,33 @@ fn load_packed_4px(tex: texture_2d<u32>, x: i32, y: i32, pw: i32, mask: u32) -> 
     }
     let w1 = textureLoad(tex, vec2<i32>(min(wx + 1, pw - 1), y), 0).x;
     return ((w0 >> (rem * 8u)) | (w1 << ((4u - rem) * 8u))) & mask;
+}
+
+fn sym_luma_sad(a0x: i32, a0y: i32, b0x: i32, b0y: i32) -> u32 {
+    let inv_w = 1.0 / f32(p.w);
+    let inv_h = 1.0 / f32(p.h);
+    let ax0 = (f32(a0x) + 1.0) * inv_w;
+    let ax1 = (f32(a0x) + 3.0) * inv_w;
+    let ay0 = (f32(a0y) + 1.0) * inv_h;
+    let ay1 = (f32(a0y) + 3.0) * inv_h;
+    let bx0 = (f32(b0x) + 1.0) * inv_w;
+    let bx1 = (f32(b0x) + 3.0) * inv_w;
+    let by0 = (f32(b0y) + 1.0) * inv_h;
+    let by1 = (f32(b0y) + 3.0) * inv_h;
+    let qa = vec4<f32>(
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(ax0, ay0), 0.0).r,
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(ax1, ay0), 0.0).r,
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(ax0, ay1), 0.0).r,
+        textureSampleLevel(pyr_a, samp_lin, vec2<f32>(ax1, ay1), 0.0).r,
+    );
+    let qb = vec4<f32>(
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(bx0, by0), 0.0).r,
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(bx1, by0), 0.0).r,
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(bx0, by1), 0.0).r,
+        textureSampleLevel(pyr_b, samp_lin, vec2<f32>(bx1, by1), 0.0).r,
+    );
+    let d = abs(qa - qb);
+    return u32((d.x + d.y + d.z + d.w) * 96.0);
 }
 
 fn sym_hamming_4x4(bx: i32, by: i32, vx: i32, vy: i32) -> u32 {
@@ -671,7 +736,7 @@ fn sym_hamming_4x4(bx: i32, by: i32, vx: i32, vy: i32) -> u32 {
         let cb = load_packed_4px(cen_b, b0x, yb, pw, mask);
         s = s + countOneBits(ca ^ cb);
     }
-    return s;
+    return s + sym_luma_sad(a0x, a0y, b0x, b0y);
 }
 
 fn load_f(x: i32, y: i32) -> vec2<i32> {
@@ -706,7 +771,7 @@ fn reg_cost_m(ham: u32, v: vec2<i32>, med: vec2<i32>) -> u32 {
     return ham + p.lambda * u32(abs(v.x - med.x) + abs(v.y - med.y));
 }
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(8, 8, 1)
 fn mid_init_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bi = gid.x;
     let bj = gid.y;
@@ -768,7 +833,7 @@ fn mid_init_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(mid_out, vec2<i32>(bxi, byi), vec4<f32>(f32(best.x), f32(best.y), 0.0, 1.0));
 }
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(8, 8, 1)
 fn mid_refine_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bi = gid.x;
     let bj = gid.y;
@@ -826,7 +891,7 @@ fn mid_refine_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(mid_out, vec2<i32>(bxi, byi), vec4<f32>(f32(best.x), f32(best.y), 0.0, 1.0));
 }
 
-@compute @workgroup_size(16, 8, 1)
+@compute @workgroup_size(8, 8, 1)
 fn subpixel_mid_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bi = gid.x;
     let bj = gid.y;
@@ -882,15 +947,23 @@ struct WarpParams {
     bw1: u32,
     bh1: u32,
     t_val: f32,
-    upscale: u32,
+    dt_hist: f32,
+    mode: u32,
+    is_pass_b: u32,
+    hist_valid: u32,
+    sharpness: f32,
     scale_x: f32,
     scale_y: f32,
     inv_sw: f32,
     inv_sh: f32,
     inv_scw: f32,
     inv_sch: f32,
+    inv_ow: f32,
+    inv_oh: f32,
     uv_byte_off: u32,
     total_nv12_u32: u32,
+    write_hi_y: u32,
+    _pad0: u32,
 };
 
 @group(0) @binding(0) var<uniform> wp: WarpParams;
@@ -903,7 +976,12 @@ struct WarpParams {
 @group(0) @binding(7) var flow_b1: texture_2d<f32>;
 @group(0) @binding(8) var flow_m1: texture_2d<f32>;
 @group(0) @binding(9) var<storage, read> cut_flag: array<u32>;
-@group(0) @binding(10) var<storage, read_write> out_nv12: array<u32>;
+@group(0) @binding(10) var hist_y_prev: texture_2d<f32>;
+@group(0) @binding(11) var hist_uv_prev: texture_2d<f32>;
+@group(0) @binding(12) var hist_y_curr: texture_storage_2d<__HIST_Y_FMT__, write>;
+@group(0) @binding(13) var hist_uv_curr: texture_storage_2d<__HIST_UV_FMT__, write>;
+@group(0) @binding(14) var hi_y_out: texture_storage_2d<__HIST_Y_FMT__, write>;
+@group(0) @binding(15) var<storage, read_write> out_nv12: array<u32>;
 
 fn sample_y0(px: f32, py: f32) -> flt {
     let uv = vec2<f32>((px + 0.5) * wp.inv_sw, (py + 0.5) * wp.inv_sh);
@@ -957,7 +1035,6 @@ fn is_static_4x4(px: f32, py: f32) -> bool {
     let xi = clamp(i32(round(px)), 0, i32(wp.sw) - 1);
     let yi = clamp(i32(round(py)), 0, i32(wp.sh) - 1);
     let eps = flt(4.0 / 255.0);
-    // Test inner 2x2 first for immediate early-exit on moving areas
     let a00 = load_y0_i(xi, yi);
     if (abs(a00 - load_y1_i(xi, yi)) >= eps) { return false; }
     let a10 = load_y0_i(xi + 1, yi);
@@ -980,7 +1057,6 @@ fn is_static_4x4(px: f32, py: f32) -> bool {
             max_y = max(max_y, va);
         }
     }
-    // Only force HUD lock when the static 4x4 patch actually contains edge/UI detail
     return (max_y - min_y) > eps;
 }
 
@@ -988,6 +1064,7 @@ struct QuadFlow {
     vm00: vec2f, vm10: vec2f, vm01: vec2f, vm11: vec2f,
     w00: flt, w10: flt, w01: flt, w11: flt,
     occ_wt_b: flt,
+    occ_factor: flt,
     hud_lock: bool,
     uniform_flow: bool,
 };
@@ -995,10 +1072,24 @@ struct QuadFlow {
 fn gather_quad_flow(px: f32, py: f32) -> QuadFlow {
     var q: QuadFlow;
     let t = flt(wp.t_val);
+    if (wp.is_pass_b != 0u) {
+        q.hud_lock = is_static_4x4(px, py);
+        q.uniform_flow = true;
+        q.occ_wt_b = t;
+        q.occ_factor = flt(0.0);
+        if (!q.hud_lock && wp.mode == 3u && wp.t_val > 0.5) {
+            q.vm00 = sample_flow_b_l0(px, py);
+        } else {
+            q.vm00 = vec2f(flt(0.0), flt(0.0));
+        }
+        return q;
+    }
+
     if (is_static_4x4(px, py)) {
         q.hud_lock = true;
         q.uniform_flow = true;
         q.occ_wt_b = t;
+        q.occ_factor = flt(0.0);
         return q;
     }
     q.hud_lock = false;
@@ -1030,41 +1121,15 @@ fn gather_quad_flow(px: f32, py: f32) -> QuadFlow {
     );
     q.uniform_flow = d_max < flt(0.5);
     q.occ_wt_b = t;
-    if (!q.uniform_flow) {
-        let vm = (q.vm00 + q.vm10 + q.vm01 + q.vm11) * flt(0.25);
-        let omt = one - t;
-        let p0x = px - f32(t * vm.x);
-        let p0y = py - f32(t * vm.y);
-        let p1x = px + f32(omt * vm.x);
-        let p1y = py + f32(omt * vm.y);
-
-        let f_at_0 = sample_flow_f_l0(p0x, p0y);
-        let b_at_f = sample_flow_b_l0(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y));
-        let err_0 = length(vec2<f32>(f_at_0 + b_at_f));
-
-        let b_at_1 = sample_flow_b_l0(p1x, p1y);
-        let f_at_b = sample_flow_f_l0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y));
-        let err_1 = length(vec2<f32>(b_at_1 + f_at_b));
-
-        let occ_thresh = 3.5 + 0.15 * length(vec2<f32>(vm));
-        if (err_0 > occ_thresh && err_1 <= occ_thresh) {
-            q.occ_wt_b = flt(0.0);
-        } else if (err_1 > occ_thresh && err_0 <= occ_thresh) {
-            q.occ_wt_b = flt(1.0);
-        } else if (err_0 > occ_thresh && err_1 > occ_thresh) {
-            if (err_0 > err_1 + 1.5) {
-                q.occ_wt_b = flt(0.0);
-            } else if (err_1 > err_0 + 1.5) {
-                q.occ_wt_b = flt(1.0);
-            }
-        }
-    }
+    q.occ_factor = flt(0.0);
     return q;
 }
 
 struct FlowEval {
     v: vec2f,
     wt_b: flt,
+    occ_factor: flt,
+    fb: flt,
     hud: bool,
 };
 
@@ -1072,9 +1137,20 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
     var out: FlowEval;
     let t = flt(wp.t_val);
     let omt = flt(1.0) - t;
+    let one = flt(1.0);
+    if (wp.is_pass_b != 0u) {
+        out.v = q.vm00;
+        out.wt_b = t;
+        out.occ_factor = flt(0.0);
+        out.fb = flt(0.0);
+        out.hud = q.hud_lock;
+        return out;
+    }
     if (q.hud_lock) {
         out.v = vec2f(flt(0.0), flt(0.0));
         out.wt_b = t;
+        out.occ_factor = flt(0.0);
+        out.fb = flt(0.0);
         out.hud = true;
         return out;
     }
@@ -1083,25 +1159,41 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
     if (q.uniform_flow) {
         v = q.vm00;
     } else {
-        var vacc = vec2f(flt(0.0), flt(0.0));
-        var wsum = flt(0.0);
-        let reg = flt(0.0008);
-
+        var best_w = flt(-1.0);
+        var best_v = q.vm00;
+        var cand_wts = array<flt, 4>(flt(0.0), flt(0.0), flt(0.0), flt(0.0));
         var cands_v = array<vec2f, 4>(q.vm00, q.vm10, q.vm01, q.vm11);
         var cands_w = array<flt, 4>(q.w00, q.w10, q.w01, q.w11);
+        let reg = flt(0.0020);
         for (var k: u32 = 0u; k < 4u; k = k + 1u) {
             let cv = cands_v[k];
-            let ya = sample_y0(px - f32(t * cv.x), py - f32(t * cv.y));
-            let yb = sample_y1(px + f32(omt * cv.x), py + f32(omt * cv.y));
-            let d = ya - yb;
-            let w = cands_w[k] * (reg / (reg + d * d));
-            vacc = vacc + cv * w;
-            wsum = wsum + w;
+            let p0x = px - f32(t * cv.x);
+            let p0y = py - f32(t * cv.y);
+            let p1x = px + f32(omt * cv.x);
+            let p1y = py + f32(omt * cv.y);
+            let d0 = sample_y0(p0x, p0y) - sample_y1(p1x, p1y);
+            let d1 = sample_y0(p0x - 1.25, p0y + 1.25) - sample_y1(p1x - 1.25, p1y + 1.25);
+            let d2 = sample_y0(p0x + 1.25, p0y - 1.25) - sample_y1(p1x + 1.25, p1y - 1.25);
+            let err2 = (d0 * d0 + d1 * d1 + d2 * d2) * flt(1.0 / 3.0);
+            let w = cands_w[k] * (reg / (reg + err2));
+            cand_wts[k] = w;
+            if (w > best_w) {
+                best_w = w;
+                best_v = cv;
+            }
         }
-        v = select(q.vm00, vacc / wsum, wsum > flt(1e-4));
+        var vacc = vec2f(flt(0.0), flt(0.0));
+        var wsum = flt(0.0);
+        for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+            let cv = cands_v[k];
+            if (abs(cv.x - best_v.x) + abs(cv.y - best_v.y) <= flt(2.5)) {
+                vacc = vacc + cv * cand_wts[k];
+                wsum = wsum + cand_wts[k];
+            }
+        }
+        v = select(best_v, vacc / wsum, wsum > flt(1e-4));
     }
 
-    // Thin 1-2px static HUD glyph lock: require local spatial edge at (xi, yi) so moving objects over flat backgrounds are never erased
     if (abs(v.x) + abs(v.y) > flt(0.25)) {
         let xi = clamp(i32(round(px)), 0, i32(wp.sw) - 1);
         let yi = clamp(i32(round(py)), 0, i32(wp.sh) - 1);
@@ -1122,6 +1214,8 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
                 if (nbr <= flt(10.0 / 255.0)) {
                     out.v = vec2f(flt(0.0), flt(0.0));
                     out.wt_b = t;
+                    out.occ_factor = flt(0.0);
+                    out.fb = flt(0.0);
                     out.hud = true;
                     return out;
                 }
@@ -1129,63 +1223,150 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
         }
     }
 
+    var wt_b = t;
+    var occ_factor = flt(0.0);
+    var fb = flt(0.0);
+    let ya_c = sample_y0(px, py);
+    let yb_c = sample_y1(px, py);
+    if (abs(v.x) + abs(v.y) > flt(0.25) || !q.uniform_flow || abs(ya_c - yb_c) > flt(0.04)) {
+        let p0x = px - f32(t * v.x);
+        let p0y = py - f32(t * v.y);
+        let p1x = px + f32(omt * v.x);
+        let p1y = py + f32(omt * v.y);
+
+        let f_at_0 = sample_flow_f_l0(p0x, p0y);
+        let b_at_f = sample_flow_b_l0(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y));
+        let perr_0 = abs(f32(sample_y0(p0x, p0y)) - f32(sample_y1(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y))));
+        let perr_th0 = select(0.20, 0.07, length(vec2<f32>(f_at_0)) < 1.5);
+        let err_0 = length(vec2<f32>(f_at_0 + b_at_f)) + max(perr_0 - perr_th0, 0.0) * 32.0;
+
+        let b_at_1 = sample_flow_b_l0(p1x, p1y);
+        let f_at_b = sample_flow_f_l0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y));
+        let perr_1 = abs(f32(sample_y1(p1x, p1y)) - f32(sample_y0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y))));
+        let perr_th1 = select(0.20, 0.07, length(vec2<f32>(b_at_1)) < 1.5);
+        let err_1 = length(vec2<f32>(b_at_1 + f_at_b)) + max(perr_1 - perr_th1, 0.0) * 32.0;
+
+        let v_len = length(vec2<f32>(v));
+        let occ_thresh = 3.5 + 0.15 * v_len;
+        let min_err = min(err_0, err_1);
+        let max_err = max(err_0, err_1);
+        let fb_lo = max(occ_thresh * 0.80, 2.8);
+        let fb_span = max(occ_thresh * 0.45, 1.5);
+        let fb_cycle = flt(clamp((min_err - fb_lo) / fb_span, 0.0, 1.0));
+        fb = fb_cycle;
+        if (v_len > 2.5 && max_err > occ_thresh) {
+            let fb_fg = flt(clamp((max_err - occ_thresh) / max(occ_thresh * 0.5, 2.0), 0.0, 1.0));
+            fb = max(fb, fb_fg);
+        }
+        if (max_err > occ_thresh) {
+            occ_factor = flt(clamp((max_err - occ_thresh) * 0.5, 0.0, 1.0));
+        }
+        occ_factor = max(occ_factor, fb);
+        let rel = one - fb;
+        if (err_0 > occ_thresh && err_1 <= occ_thresh) {
+            let alpha = flt(clamp((err_0 - occ_thresh) * 0.35, 0.0, 1.0)) * rel;
+            wt_b = t * (one - alpha);
+        } else if (err_1 > occ_thresh && err_0 <= occ_thresh) {
+            let alpha = flt(clamp((err_1 - occ_thresh) * 0.35, 0.0, 1.0)) * rel;
+            wt_b = t + (one - t) * alpha;
+        }
+    }
+
     out.v = v;
-    out.wt_b = q.occ_wt_b;
+    out.wt_b = wt_b;
+    out.occ_factor = occ_factor;
+    out.fb = fb;
     out.hud = false;
     return out;
 }
 
-// FSR 1.0 EASU 12-tap elliptical Lanczos2 directional upscale on Luma
-fn easu_tap(off_x: f32, off_y: f32, dir: vec2f, len_sq: flt, lob: flt, clp: flt) -> flt {
+// Motion-compensated Luma fetch at arbitrary low-res coordinates `(sx, sy)`
+fn fetch_mc_y(ev: FlowEval, sx: f32, sy: f32) -> flt {
+    if (wp.is_pass_b != 0u) {
+        return select(sample_y0(sx, sy), sample_y1(sx, sy), wp.t_val > 0.5);
+    }
+    if (cut_flag[0] != 0u) {
+        return select(sample_y0(sx, sy), sample_y1(sx, sy), wp.t_val > 0.5);
+    }
+    let t = flt(wp.t_val);
+    let omt = flt(1.0) - t;
+    if (ev.hud) {
+        return sample_y0(sx, sy) * omt + sample_y1(sx, sy) * t;
+    }
+    let ya = sample_y0(sx - f32(t * ev.v.x), sy - f32(t * ev.v.y));
+    let yb = sample_y1(sx + f32(omt * ev.v.x), sy + f32(omt * ev.v.y));
+    let mc = ya * (flt(1.0) - ev.wt_b) + yb * ev.wt_b;
+    var fb_eff = ev.fb;
+    let d_mc = abs(ya - yb);
+    if (abs(ev.wt_b - t) < flt(0.20) && d_mc > flt(0.14)) {
+        fb_eff = max(fb_eff, clamp((d_mc - flt(0.14)) / flt(0.14), flt(0.0), flt(1.0)));
+    }
+    if (fb_eff <= flt(0.001)) {
+        return mc;
+    }
+    let coloc = sample_y0(sx, sy) * omt + sample_y1(sx, sy) * t;
+    return mc * (flt(1.0) - fb_eff) + coloc * fb_eff;
+}
+
+fn fetch_mc_y_int(ev: FlowEval, ix: i32, iy: i32) -> flt {
+    if (wp.is_pass_b != 0u) {
+        return select(load_y0_i(ix, iy), load_y1_i(ix, iy), wp.t_val > 0.5);
+    }
+    return fetch_mc_y(ev, f32(ix), f32(iy));
+}
+
+fn fetch_mc_uv(ev: FlowEval, sx: f32, sy: f32) -> vec2f {
+    if (wp.is_pass_b != 0u) {
+        return select(sample_uv0(sx, sy), sample_uv1(sx, sy), wp.t_val > 0.5);
+    }
+    if (cut_flag[0] != 0u) {
+        return select(sample_uv0(sx, sy), sample_uv1(sx, sy), wp.t_val > 0.5);
+    }
+    let t = flt(wp.t_val);
+    let omt = flt(1.0) - t;
+    if (ev.hud) {
+        return sample_uv0(sx, sy) * omt + sample_uv1(sx, sy) * t;
+    }
+    let ua = sample_uv0(sx - f32(t * ev.v.x) * 0.5, sy - f32(t * ev.v.y) * 0.5);
+    let ub = sample_uv1(sx + f32(omt * ev.v.x) * 0.5, sy + f32(omt * ev.v.y) * 0.5);
+    let mc = ua * (flt(1.0) - ev.wt_b) + ub * ev.wt_b;
+    var fb_eff = ev.fb;
+    let d_uv = flt(length(vec2<f32>(ua - ub)));
+    if (abs(ev.wt_b - t) < flt(0.20) && d_uv > flt(0.06)) {
+        fb_eff = max(fb_eff, clamp((d_uv - flt(0.06)) / flt(0.06), flt(0.0), flt(1.0)));
+    }
+    if (fb_eff <= flt(0.001)) {
+        return mc;
+    }
+    let coloc = sample_uv0(sx, sy) * omt + sample_uv1(sx, sy) * t;
+    return mc * (flt(1.0) - fb_eff) + coloc * fb_eff;
+}
+
+fn easu_tap(off_x: f32, off_y: f32, dir: vec2f, stretch: flt, lob: flt, clp: flt) -> flt {
     let ox = flt(off_x);
     let oy = flt(off_y);
     let rotx = ox * dir.x + oy * dir.y;
     let roty = -ox * dir.y + oy * dir.x;
-    let sx = rotx * len_sq;
-    let sy = roty;
-    let d2 = min(sx * sx + sy * sy, clp);
-    let w_b = flt(0.4) * d2 - flt(1.0);
-    let w_a = lob * d2 - flt(1.0);
-    let w_b2 = w_b * w_b;
-    let w_a2 = w_a * w_a;
-    let w = (flt(25.0 / 16.0) * w_b2 - flt(9.0 / 16.0)) * w_a2;
-    return w;
+    let sx = rotx * stretch;
+    let d2 = min(sx * sx + roty * roty, clp);
+    let wb = flt(0.4) * d2 - flt(1.0);
+    let wa = lob * d2 - flt(1.0);
+    return (flt(25.0 / 16.0) * wb * wb - flt(9.0 / 16.0)) * wa * wa;
 }
 
-fn sample_easu_y(is_frame1: bool, px: f32, py: f32) -> flt {
-    let fp = floor(vec2<f32>(px, py));
-    let pp = vec2<f32>(px, py) - fp;
-    let ix = i32(fp.x);
-    let iy = i32(fp.y);
-
-    var b: flt; var c: flt;
-    var e: flt; var f: flt; var g: flt; var h: flt;
-    var i: flt; var j: flt; var k: flt; var l: flt;
-    var n: flt; var o: flt;
-
-    if (is_frame1) {
-        b = load_y1_i(ix, iy - 1);     c = load_y1_i(ix + 1, iy - 1);
-        e = load_y1_i(ix - 1, iy);     f = load_y1_i(ix, iy);     g = load_y1_i(ix + 1, iy);     h = load_y1_i(ix + 2, iy);
-        i = load_y1_i(ix - 1, iy + 1); j = load_y1_i(ix, iy + 1); k = load_y1_i(ix + 1, iy + 1); l = load_y1_i(ix + 2, iy + 1);
-        n = load_y1_i(ix, iy + 2);     o = load_y1_i(ix + 1, iy + 2);
-    } else {
-        b = load_y0_i(ix, iy - 1);     c = load_y0_i(ix + 1, iy - 1);
-        e = load_y0_i(ix - 1, iy);     f = load_y0_i(ix, iy);     g = load_y0_i(ix + 1, iy);     h = load_y0_i(ix + 2, iy);
-        i = load_y0_i(ix - 1, iy + 1); j = load_y0_i(ix, iy + 1); k = load_y0_i(ix + 1, iy + 1); l = load_y0_i(ix + 2, iy + 1);
-        n = load_y0_i(ix, iy + 2);     o = load_y0_i(ix + 1, iy + 2);
-    }
-
-    // Local gradient & edge anisotropy across the inner 2x2 neighborhood
-    let dx0 = g - e; let dy0 = j - b;
-    let dx1 = h - f; let dy1 = k - c;
-    let dx2 = k - i; let dy2 = n - f;
-    let dx3 = l - j; let dy3 = o - g;
-
+fn eval_12tap_from_samples(
+    pp: vec2<f32>,
+    b: flt, c: flt, e: flt, f: flt, g: flt, h: flt,
+    i: flt, j: flt, k: flt, l: flt, n: flt, o: flt,
+    do_sgsr_sharpen: bool,
+) -> flt {
     let fx = flt(pp.x);
     let fy = flt(pp.y);
     let one = flt(1.0);
-    let gx = (dx0 * (one - fx) + dx1 * fx) * (one - fy) + (dx2 * (one - fx) + dx3 * fx) * fy;
-    let gy = (dy0 * (one - fx) + dy1 * fx) * (one - fy) + (dy2 * (one - fx) + dy3 * fx) * fy;
+    let gx = ((g - e) * (one - fx) + (h - f) * fx) * (one - fy)
+           + ((k - i) * (one - fx) + (l - j) * fx) * fy;
+    let gy = ((j - b) * (one - fx) + (k - c) * fx) * (one - fy)
+           + ((n - f) * (one - fx) + (o - g) * fx) * fy;
 
     let d_len2 = gx * gx + gy * gy;
     var dir = vec2f(one, flt(0.0));
@@ -1197,9 +1378,9 @@ fn sample_easu_y(is_frame1: bool, px: f32, py: f32) -> flt {
         let grad_sum = abs(gx) + abs(gy) + flt(1e-4);
         aniso = clamp((grad_max / grad_sum - flt(0.5)) * flt(2.0), flt(0.0), one);
     }
-    let stretch = one / max(one + aniso * flt(0.75), flt(1.0));
+    let stretch = one / max(one + aniso * flt(0.75), one);
     let lob = flt(0.5) - flt(0.29) * aniso;
-    let clp = flt(1.0) / lob;
+    let clp = one / lob;
 
     let ox = pp.x;
     let oy = pp.y;
@@ -1221,101 +1402,466 @@ fn sample_easu_y(is_frame1: bool, px: f32, py: f32) -> flt {
 
     let min4 = min(min(f, g), min(j, k));
     let max4 = max(max(f, g), max(j, k));
-    return clamp(acc / max(wsum, flt(1e-4)), min4, max4);
+    let base = clamp(acc / max(wsum, flt(1e-4)), min4, max4);
+
+    if (do_sgsr_sharpen && wp.sharpness > 0.0) {
+        let ring_avg = (f + g + j + k) * flt(0.25);
+        let sh = flt(wp.sharpness * 0.65);
+        return clamp(base + sh * (base - ring_avg), min4, max4);
+    }
+    return base;
 }
 
-fn cas_sharpen(c: flt, n: flt, s: flt, w: flt, e: flt) -> flt {
-    let min_g = min(c, min(min(n, s), min(w, e)));
-    let max_g = max(c, max(max(n, s), max(w, e)));
-    let amp = clamp(min(min_g, flt(1.0) - max_g) / max(max_g, flt(1e-4)), flt(0.0), flt(1.0));
-    let wt = -flt(sqrt(f32(amp))) * flt(0.14);
-    return clamp((c + wt * (n + s + w + e)) / (flt(1.0) + flt(4.0) * wt), flt(0.0), flt(1.0));
+fn spatial_upscale_12tap(ev: FlowEval, px: f32, py: f32, do_sgsr_sharpen: bool) -> flt {
+    let fp = floor(vec2<f32>(px, py));
+    let pp = vec2<f32>(px, py) - fp;
+    let ix = i32(fp.x);
+    let iy = i32(fp.y);
+
+    let b = fetch_mc_y_int(ev, ix, iy - 1);
+    let c = fetch_mc_y_int(ev, ix + 1, iy - 1);
+    let e = fetch_mc_y_int(ev, ix - 1, iy);
+    let f = fetch_mc_y_int(ev, ix, iy);
+    let g = fetch_mc_y_int(ev, ix + 1, iy);
+    let h = fetch_mc_y_int(ev, ix + 2, iy);
+    let i = fetch_mc_y_int(ev, ix - 1, iy + 1);
+    let j = fetch_mc_y_int(ev, ix, iy + 1);
+    let k = fetch_mc_y_int(ev, ix + 1, iy + 1);
+    let l = fetch_mc_y_int(ev, ix + 2, iy + 1);
+    let n = fetch_mc_y_int(ev, ix, iy + 2);
+    let o = fetch_mc_y_int(ev, ix + 1, iy + 2);
+    return eval_12tap_from_samples(pp, b, c, e, f, g, h, i, j, k, l, n, o, do_sgsr_sharpen);
 }
 
-fn synth_y_with_flow(ev: FlowEval, px: f32, py: f32) -> flt {
-    let t = flt(wp.t_val);
-    if (cut_flag[0] != 0u) {
-        let use1 = wp.t_val > 0.5;
-        if (wp.upscale != 0u) {
-            return sample_easu_y(use1, px, py);
-        }
-        return select(sample_y0(px, py), sample_y1(px, py), use1);
-    }
+var<workgroup> sh_tile: array<flt, 361>;
+var<workgroup> sh_flow: array<vec4f, 64>;
+var<workgroup> sh_fb: array<flt, 64>;
 
-    if (ev.hud) {
-        if (wp.upscale != 0u) {
-            let y0 = sample_easu_y(false, px, py);
-            let y1 = sample_easu_y(true, px, py);
-            return y0 * (flt(1.0) - t) + y1 * t;
-        }
-        return sample_y0(px, py) * (flt(1.0) - t) + sample_y1(px, py) * t;
-    }
-
-    let omt = flt(1.0) - t;
-    let p0x = px - f32(t * ev.v.x);
-    let p0y = py - f32(t * ev.v.y);
-    let p1x = px + f32(omt * ev.v.x);
-    let p1y = py + f32(omt * ev.v.y);
-
-    if (wp.upscale != 0u) {
-        var c: flt;
-        if (ev.wt_b <= flt(0.01)) {
-            c = sample_easu_y(false, p0x, p0y);
-        } else if (ev.wt_b >= flt(0.99)) {
-            c = sample_easu_y(true, p1x, p1y);
-        } else {
-            let y0 = sample_easu_y(false, p0x, p0y);
-            let y1 = sample_easu_y(true, p1x, p1y);
-            c = y0 * (flt(1.0) - ev.wt_b) + y1 * ev.wt_b;
-        }
-        // In-register 4-tap CAS sharpening using warped bilinear neighbor samples
-        let sx = wp.scale_x;
-        let sy = wp.scale_y;
-        let n = sample_y0(p0x, p0y - sy) * (flt(1.0) - ev.wt_b) + sample_y1(p1x, p1y - sy) * ev.wt_b;
-        let s = sample_y0(p0x, p0y + sy) * (flt(1.0) - ev.wt_b) + sample_y1(p1x, p1y + sy) * ev.wt_b;
-        let w_s = sample_y0(p0x - sx, p0y) * (flt(1.0) - ev.wt_b) + sample_y1(p1x - sx, p1y) * ev.wt_b;
-        let e_s = sample_y0(p0x + sx, p0y) * (flt(1.0) - ev.wt_b) + sample_y1(p1x + sx, p1y) * ev.wt_b;
-        return cas_sharpen(c, n, s, w_s, e_s);
-    }
-
-    let ya = sample_y0(p0x, p0y);
-    let yb = sample_y1(p1x, p1y);
-    return ya * (flt(1.0) - ev.wt_b) + yb * ev.wt_b;
+fn flow_eval_from_packed(fv: vec4f, fb: flt) -> FlowEval {
+    var ev: FlowEval;
+    ev.v = vec2f(fv.x, fv.y);
+    ev.wt_b = fv.z;
+    ev.hud = fv.w < flt(0.0);
+    ev.occ_factor = select(fv.w, flt(0.0), ev.hud);
+    ev.fb = select(fb, flt(0.0), ev.hud);
+    return ev;
 }
 
-fn synth_uv_with_flow(ev: FlowEval, sx: f32, sy: f32) -> vec2f {
-    let t = flt(wp.t_val);
-    if (cut_flag[0] != 0u) {
-        return select(sample_uv0(sx, sy), sample_uv1(sx, sy), wp.t_val > 0.5);
+fn tile_fill_y(
+    wid: vec3<u32>,
+    lid: u32,
+    base_ix: i32,
+    base_iy: i32,
+    tile_w: i32,
+    tile_cnt: u32,
+) {
+    let inv_tw = 1.0 / f32(tile_w) + 1e-4;
+    if (wp.is_pass_b != 0u || cut_flag[0] != 0u) {
+        let use_y1 = wp.t_val > 0.5;
+        for (var k: u32 = lid; k < tile_cnt; k = k + 64u) {
+            let ty = i32(f32(k) * inv_tw);
+            let tx = i32(k) - ty * tile_w;
+            let ix = base_ix + tx;
+            let iy = base_iy + ty;
+            sh_tile[k] = select(load_y0_i(ix, iy), load_y1_i(ix, iy), use_y1);
+        }
+    } else {
+        let inv_2sx = 0.5 / wp.scale_x;
+        let inv_2sy = 0.5 / wp.scale_y;
+        let wqx = i32(wid.x * 8u);
+        let wqy = i32(wid.y * 8u);
+        let t = flt(wp.t_val);
+        let omt = flt(1.0) - t;
+        for (var k: u32 = lid; k < tile_cnt; k = k + 64u) {
+            let ty = i32(f32(k) * inv_tw);
+            let tx = i32(k) - ty * tile_w;
+            let ix = base_ix + tx;
+            let iy = base_iy + ty;
+            let lq_x = clamp(i32(round((f32(ix) + 0.5) * inv_2sx - 0.75)) - wqx, 0, 7);
+            let lq_y = clamp(i32(round((f32(iy) + 0.5) * inv_2sy - 0.75)) - wqy, 0, 7);
+            let fidx = lq_y * 8 + lq_x;
+            let fv = sh_flow[fidx];
+            if (fv.w < flt(0.0)) {
+                sh_tile[k] = load_y0_i(ix, iy) * omt + load_y1_i(ix, iy) * t;
+            } else {
+                let ya = sample_y0(f32(ix) - f32(t * fv.x), f32(iy) - f32(t * fv.y));
+                let yb = sample_y1(f32(ix) + f32(omt * fv.x), f32(iy) + f32(omt * fv.y));
+                let mc = ya * (flt(1.0) - fv.z) + yb * fv.z;
+                var fb_eff = sh_fb[fidx];
+                let d_mc = abs(ya - yb);
+                if (abs(fv.z - t) < flt(0.20) && d_mc > flt(0.14)) {
+                    fb_eff = max(fb_eff, clamp((d_mc - flt(0.14)) / flt(0.14), flt(0.0), flt(1.0)));
+                }
+                if (fb_eff <= flt(0.001)) {
+                    sh_tile[k] = mc;
+                } else {
+                    let coloc = load_y0_i(ix, iy) * omt + load_y1_i(ix, iy) * t;
+                    sh_tile[k] = mc * (flt(1.0) - fb_eff) + coloc * fb_eff;
+                }
+            }
+        }
     }
-    if (ev.hud) {
-        return sample_uv0(sx, sy) * (flt(1.0) - t) + sample_uv1(sx, sy) * t;
+}
+
+fn tile_at(lx: i32, ly: i32, tile_w: i32) -> flt {
+    return sh_tile[ly * tile_w + lx];
+}
+
+fn tile_12tap(
+    px: f32,
+    py: f32,
+    base_ix: i32,
+    base_iy: i32,
+    tile_w: i32,
+    do_sgsr_sharpen: bool,
+) -> flt {
+    let fp = floor(vec2<f32>(px, py));
+    let pp = vec2<f32>(px, py) - fp;
+    let lx = i32(fp.x) - base_ix;
+    let ly = i32(fp.y) - base_iy;
+
+    let b = tile_at(lx,     ly - 1, tile_w);
+    let c = tile_at(lx + 1, ly - 1, tile_w);
+    let e = tile_at(lx - 1, ly,     tile_w);
+    let f = tile_at(lx,     ly,     tile_w);
+    let g = tile_at(lx + 1, ly,     tile_w);
+    let h = tile_at(lx + 2, ly,     tile_w);
+    let i = tile_at(lx - 1, ly + 1, tile_w);
+    let j = tile_at(lx,     ly + 1, tile_w);
+    let k = tile_at(lx + 1, ly + 1, tile_w);
+    let l = tile_at(lx + 2, ly + 1, tile_w);
+    let n = tile_at(lx,     ly + 2, tile_w);
+    let o = tile_at(lx + 1, ly + 2, tile_w);
+    return eval_12tap_from_samples(pp, b, c, e, f, g, h, i, j, k, l, n, o, do_sgsr_sharpen);
+}
+
+// Shared-weight 5-tap Catmull-Rom bicubic reprojection across all 4 pixels of a 2x2 quad
+fn sample_catmull_rom_quad_y(hist_uv_00: vec2<f32>) -> vec4f {
+    let dims = vec2<f32>(f32(wp.ow), f32(wp.oh));
+    let pos = hist_uv_00 * dims;
+    let tc = floor(pos - 0.5) + 0.5;
+    let f = pos - tc;
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = 1.0 - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let tc12 = tc + w2 / max(w12, vec2<f32>(1e-4));
+    let tc0 = tc - 1.0;
+    let tc3 = tc + 2.0;
+
+    let wt0 = w12.x * w0.y;
+    let wt1 = w0.x * w12.y;
+    let wt2 = w12.x * w12.y;
+    let wt3 = w3.x * w12.y;
+    let wt4 = w12.x * w3.y;
+    let inv_wsum = 1.0 / max(wt0 + wt1 + wt2 + wt3 + wt4, 1e-4);
+
+    let inv = vec2<f32>(wp.inv_ow, wp.inv_oh);
+    let dx = vec2<f32>(wp.inv_ow, 0.0);
+    let dy = vec2<f32>(0.0, wp.inv_oh);
+
+    let uv0 = vec2<f32>(tc12.x, tc0.y) * inv;
+    let uv1 = vec2<f32>(tc0.x, tc12.y) * inv;
+    let uv2 = vec2<f32>(tc12.x, tc12.y) * inv;
+    let uv3 = vec2<f32>(tc3.x, tc12.y) * inv;
+    let uv4 = vec2<f32>(tc12.x, tc3.y) * inv;
+
+    let a00 = textureSampleLevel(hist_y_prev, samp_lin, uv0, 0.0).r * wt0
+            + textureSampleLevel(hist_y_prev, samp_lin, uv1, 0.0).r * wt1
+            + textureSampleLevel(hist_y_prev, samp_lin, uv2, 0.0).r * wt2
+            + textureSampleLevel(hist_y_prev, samp_lin, uv3, 0.0).r * wt3
+            + textureSampleLevel(hist_y_prev, samp_lin, uv4, 0.0).r * wt4;
+
+    let a10 = textureSampleLevel(hist_y_prev, samp_lin, uv0 + dx, 0.0).r * wt0
+            + textureSampleLevel(hist_y_prev, samp_lin, uv1 + dx, 0.0).r * wt1
+            + textureSampleLevel(hist_y_prev, samp_lin, uv2 + dx, 0.0).r * wt2
+            + textureSampleLevel(hist_y_prev, samp_lin, uv3 + dx, 0.0).r * wt3
+            + textureSampleLevel(hist_y_prev, samp_lin, uv4 + dx, 0.0).r * wt4;
+
+    let a01 = textureSampleLevel(hist_y_prev, samp_lin, uv0 + dy, 0.0).r * wt0
+            + textureSampleLevel(hist_y_prev, samp_lin, uv1 + dy, 0.0).r * wt1
+            + textureSampleLevel(hist_y_prev, samp_lin, uv2 + dy, 0.0).r * wt2
+            + textureSampleLevel(hist_y_prev, samp_lin, uv3 + dy, 0.0).r * wt3
+            + textureSampleLevel(hist_y_prev, samp_lin, uv4 + dy, 0.0).r * wt4;
+
+    let dxy = dx + dy;
+    let a11 = textureSampleLevel(hist_y_prev, samp_lin, uv0 + dxy, 0.0).r * wt0
+            + textureSampleLevel(hist_y_prev, samp_lin, uv1 + dxy, 0.0).r * wt1
+            + textureSampleLevel(hist_y_prev, samp_lin, uv2 + dxy, 0.0).r * wt2
+            + textureSampleLevel(hist_y_prev, samp_lin, uv3 + dxy, 0.0).r * wt3
+            + textureSampleLevel(hist_y_prev, samp_lin, uv4 + dxy, 0.0).r * wt4;
+
+    return vec4f(clamp(vec4<f32>(a00, a10, a01, a11) * inv_wsum, vec4<f32>(0.0), vec4<f32>(1.0)));
+}
+fn sample_catmull_rom_y(uv: vec2<f32>) -> flt {
+    let dims = vec2<f32>(f32(wp.ow), f32(wp.oh));
+    let pos = uv * dims;
+    let tc = floor(pos - 0.5) + 0.5;
+    let f = pos - tc;
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = 1.0 - w0 - w1 - w3;
+
+    let w12 = w1 + w2;
+    let tc12 = tc + w2 / max(w12, vec2<f32>(1e-4));
+    let tc0 = tc - 1.0;
+    let tc3 = tc + 2.0;
+
+    let inv = vec2<f32>(wp.inv_ow, wp.inv_oh);
+    let uv0 = vec2<f32>(tc12.x, tc0.y) * inv;
+    let uv1 = vec2<f32>(tc0.x, tc12.y) * inv;
+    let uv2 = vec2<f32>(tc12.x, tc12.y) * inv;
+    let uv3 = vec2<f32>(tc3.x, tc12.y) * inv;
+    let uv4 = vec2<f32>(tc12.x, tc3.y) * inv;
+
+    let wt0 = w12.x * w0.y;
+    let wt1 = w0.x * w12.y;
+    let wt2 = w12.x * w12.y;
+    let wt3 = w3.x * w12.y;
+    let wt4 = w12.x * w3.y;
+    let wsum = wt0 + wt1 + wt2 + wt3 + wt4;
+
+    let acc = textureSampleLevel(hist_y_prev, samp_lin, uv0, 0.0).r * wt0
+            + textureSampleLevel(hist_y_prev, samp_lin, uv1, 0.0).r * wt1
+            + textureSampleLevel(hist_y_prev, samp_lin, uv2, 0.0).r * wt2
+            + textureSampleLevel(hist_y_prev, samp_lin, uv3, 0.0).r * wt3
+            + textureSampleLevel(hist_y_prev, samp_lin, uv4, 0.0).r * wt4;
+    return flt(clamp(acc / max(wsum, 1e-4), 0.0, 1.0));
+}
+
+fn yuv_to_ycocg(y: flt, u: flt, v: flt) -> vec3f {
+    let cb = u - flt(0.5);
+    let cr = v - flt(0.5);
+    let r = y + flt(1.402) * cr;
+    let g = y - flt(0.344136) * cb - flt(0.714136) * cr;
+    let b = y + flt(1.772) * cb;
+    let co = r - b;
+    let tmp = b + co * flt(0.5);
+    let cg = g - tmp;
+    let yy = tmp + cg * flt(0.5);
+    return vec3f(yy, co, cg);
+}
+
+fn ycocg_to_yuv(yc: vec3f) -> vec3f {
+    let tmp = yc.x - yc.z * flt(0.5);
+    let g = yc.z + tmp;
+    let b = tmp - yc.y * flt(0.5);
+    let r = b + yc.y;
+    let y = flt(0.299) * r + flt(0.587) * g + flt(0.114) * b;
+    let u = -flt(0.168736) * r - flt(0.331264) * g + flt(0.5) * b + flt(0.5);
+    let v = flt(0.5) * r - flt(0.418688) * g - flt(0.081312) * b + flt(0.5);
+    return clamp(vec3f(y, u, v), vec3f(flt(0.0)), vec3f(flt(1.0)));
+}
+
+struct YCoCgBox {
+    bmin: vec3f,
+    bmax: vec3f,
+};
+
+fn clamp_tsr_uv_nbr(ev: FlowEval, huv: vec2f, uv_c: vec2f, sx: f32, sy: f32) -> vec2f {
+    let un = fetch_mc_uv(ev, sx, sy - 1.0);
+    let us = fetch_mc_uv(ev, sx, sy + 1.0);
+    let uw = fetch_mc_uv(ev, sx - 1.0, sy);
+    let ue = fetch_mc_uv(ev, sx + 1.0, sy);
+    let uv_min = min(uv_c, min(min(un, us), min(uw, ue)));
+    let uv_max = max(uv_c, max(max(un, us), max(uw, ue)));
+    return clamp(huv, uv_min, uv_max);
+}
+
+fn ycocg_to_y_unclamped(yc_x: flt, co: flt, cg: flt) -> flt {
+    return yc_x + flt(0.0925) * co + flt(0.087) * cg;
+}
+
+fn compute_ycocg_box(ev: FlowEval, px: f32, py: f32, sx: f32, sy: f32) -> YCoCgBox {
+    let ix = i32(round(px));
+    let iy = i32(round(py));
+    let uv_c = fetch_mc_uv(ev, sx, sy);
+    var m1 = vec3f(flt(0.0));
+    var m2 = vec3f(flt(0.0));
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let yn = fetch_mc_y_int(ev, ix + dx, iy + dy);
+            let yc = yuv_to_ycocg(yn, uv_c.x, uv_c.y);
+            m1 = m1 + yc;
+            m2 = m2 + yc * yc;
+        }
     }
-    let omt = flt(1.0) - t;
-    let ua = sample_uv0(sx - f32(t * ev.v.x) * 0.5, sy - f32(t * ev.v.y) * 0.5);
-    let ub = sample_uv1(sx + f32(omt * ev.v.x) * 0.5, sy + f32(omt * ev.v.y) * 0.5);
-    return ua * (flt(1.0) - ev.wt_b) + ub * ev.wt_b;
+    let inv9 = flt(1.0 / 9.0);
+    m1 = m1 * inv9;
+    m2 = m2 * inv9;
+    let variance = max(vec3<f32>(m2 - m1 * m1), vec3<f32>(0.0));
+    let sd = vec3f(sqrt(variance));
+    let gamma = flt(1.25);
+    var box_out: YCoCgBox;
+    box_out.bmin = m1 - gamma * sd;
+    box_out.bmax = m1 + gamma * sd;
+    return box_out;
+}
+
+fn compute_ycocg_box_tile(
+    px: f32,
+    py: f32,
+    uv_c: vec2f,
+    base_ix: i32,
+    base_iy: i32,
+    tile_w: i32,
+) -> YCoCgBox {
+    let lx = i32(round(px)) - base_ix;
+    let ly = i32(round(py)) - base_iy;
+    var m1_y = flt(0.0);
+    var m2_y = flt(0.0);
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        let row = (ly + dy) * tile_w + lx;
+        let y0 = sh_tile[row - 1];
+        let y1 = sh_tile[row];
+        let y2 = sh_tile[row + 1];
+        m1_y = m1_y + y0 + y1 + y2;
+        m2_y = m2_y + y0 * y0 + y1 * y1 + y2 * y2;
+    }
+    let inv9 = flt(1.0 / 9.0);
+    m1_y = m1_y * inv9;
+    m2_y = m2_y * inv9;
+    let sd_y = flt(sqrt(max(f32(m2_y - m1_y * m1_y), 0.0)));
+    let center_yc = yuv_to_ycocg(m1_y, uv_c.x, uv_c.y);
+    let span = flt(1.25) * sd_y;
+    var box_out: YCoCgBox;
+    box_out.bmin = vec3f(center_yc.x - span, center_yc.y, center_yc.z);
+    box_out.bmax = vec3f(center_yc.x + span, center_yc.y, center_yc.z);
+    return box_out;
+}
+
+fn synth_luma_pixel(ev: FlowEval, px: f32, py: f32) -> flt {
+    if (wp.mode == 0u) {
+        return fetch_mc_y(ev, px, py);
+    }
+    if (wp.mode == 1u || wp.mode == 3u) {
+        return spatial_upscale_12tap(ev, px, py, true);
+    }
+    return spatial_upscale_12tap(ev, px, py, false);
+}
+
+fn apply_tsr_y_with_huv(ev: FlowEval, box_y: YCoCgBox, c_curr: flt, huv_raw: vec2f, ox: u32, oy: u32) -> flt {
+    if (wp.hist_valid == 0u || cut_flag[0] != 0u || ev.hud) {
+        return c_curr;
+    }
+    let p_uv = vec2<f32>((f32(ox) + 0.5) * wp.inv_ow, (f32(oy) + 0.5) * wp.inv_oh);
+    var mv_px: vec2<f32>;
+    if (wp.is_pass_b != 0u) {
+        mv_px = vec2<f32>(ev.v) * wp.dt_hist;
+    } else {
+        mv_px = -vec2<f32>(ev.v) * wp.dt_hist;
+    }
+    let hist_uv = p_uv + mv_px * vec2<f32>(wp.inv_sw, wp.inv_sh);
+    if (hist_uv.x < 0.0 || hist_uv.y < 0.0 || hist_uv.x > 1.0 || hist_uv.y > 1.0) {
+        return c_curr;
+    }
+
+    let w_hist = flt(0.85) * (flt(1.0) - ev.occ_factor);
+    if (w_hist <= flt(0.01)) {
+        return c_curr;
+    }
+
+    let hy_raw = sample_catmull_rom_y(hist_uv);
+    let hc_yc = yuv_to_ycocg(hy_raw, huv_raw.x, huv_raw.y);
+    let clamped_yc = clamp(hc_yc, box_y.bmin, box_y.bmax);
+    let clamped_yuv = ycocg_to_yuv(clamped_yc);
+    return c_curr * (flt(1.0) - w_hist) + clamped_yuv.x * w_hist;
+}
+
+fn apply_tsr_y(ev: FlowEval, box_y: YCoCgBox, c_curr: flt, uv_curr: vec2f, ox: u32, oy: u32) -> flt {
+    if (wp.hist_valid == 0u || cut_flag[0] != 0u || ev.hud) {
+        return c_curr;
+    }
+    let p_uv = vec2<f32>((f32(ox) + 0.5) * wp.inv_ow, (f32(oy) + 0.5) * wp.inv_oh);
+    var mv_px: vec2<f32>;
+    if (wp.is_pass_b != 0u) {
+        mv_px = vec2<f32>(ev.v) * wp.dt_hist;
+    } else {
+        mv_px = -vec2<f32>(ev.v) * wp.dt_hist;
+    }
+    let hist_uv = p_uv + mv_px * vec2<f32>(wp.inv_sw, wp.inv_sh);
+    if (hist_uv.x < 0.0 || hist_uv.y < 0.0 || hist_uv.x > 1.0 || hist_uv.y > 1.0) {
+        return c_curr;
+    }
+    let huv_raw = vec2f(textureSampleLevel(hist_uv_prev, samp_lin, hist_uv, 0.0).xy);
+    let _unused = uv_curr;
+    return apply_tsr_y_with_huv(ev, box_y, c_curr, huv_raw, ox, oy);
+}
+
+fn apply_tsr_uv(ev: FlowEval, c_uv: vec2f, qx: u32, qy: u32) -> vec2f {
+    if (wp.hist_valid == 0u || cut_flag[0] != 0u || ev.hud) {
+        return c_uv;
+    }
+    let p_uv = vec2<f32>((f32(qx * 2u) + 1.0) * wp.inv_ow, (f32(qy * 2u) + 1.0) * wp.inv_oh);
+    var mv_px: vec2<f32>;
+    if (wp.is_pass_b != 0u) {
+        mv_px = vec2<f32>(ev.v) * wp.dt_hist;
+    } else {
+        mv_px = -vec2<f32>(ev.v) * wp.dt_hist;
+    }
+    let hist_uv = p_uv + mv_px * vec2<f32>(wp.inv_sw, wp.inv_sh);
+    if (hist_uv.x < 0.0 || hist_uv.y < 0.0 || hist_uv.x > 1.0 || hist_uv.y > 1.0) {
+        return c_uv;
+    }
+    let w_hist = flt(0.75) * (flt(1.0) - ev.occ_factor);
+    let huv = vec2f(textureSampleLevel(hist_uv_prev, samp_lin, hist_uv, 0.0).xy);
+    return c_uv * (flt(1.0) - w_hist) + huv * w_hist;
 }
 
 fn f_to_u8(v: flt) -> u32 {
     return u32(round(clamp(f32(v), 0.0, 1.0) * 255.0));
 }
 
-var<workgroup> sh_y0: array<u32, 128>;
-var<workgroup> sh_y1: array<u32, 128>;
-var<workgroup> sh_uv: array<u32, 128>;
+var<workgroup> sh_y0: array<u32, 64>;
+var<workgroup> sh_y1: array<u32, 64>;
+var<workgroup> sh_uv: array<u32, 64>;
 
-// Fast aligned uber-shader for ow % 4 == 0: 1 thread per 2x2 Y quad + 1 UV pair, coalesced u32 writes
-@compute @workgroup_size(16, 8, 1)
-fn warp_fused_aligned(
+fn pack_and_store_nv12(
+    lid: u32,
+    in_bounds: bool,
+    qx: u32,
+    qy: u32,
+    p_y0: u32,
+    p_y1: u32,
+    p_uv: u32,
+    write_y: bool,
+) {
+    sh_y0[lid] = p_y0;
+    sh_y1[lid] = p_y1;
+    sh_uv[lid] = p_uv;
+    workgroupBarrier();
+
+    if (in_bounds && ((qx & 1u) == 0u)) {
+        let oy0 = qy * 2u;
+        let y_u32_stride = wp.ow >> 2u;
+        let x_u32 = qx >> 1u;
+        let uv_base_u32 = wp.uv_byte_off >> 2u;
+
+        if (write_y) {
+            out_nv12[oy0 * y_u32_stride + x_u32] = p_y0 | (sh_y0[lid + 1u] << 16u);
+            out_nv12[(oy0 + 1u) * y_u32_stride + x_u32] = p_y1 | (sh_y1[lid + 1u] << 16u);
+        }
+        out_nv12[uv_base_u32 + qy * y_u32_stride + x_u32] = p_uv | (sh_uv[lid + 1u] << 16u);
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn warp_aligned_none(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
     let qx = gid.x;
     let qy = gid.y;
-    let q_w = wp.ow >> 1u;
-    let q_h = wp.oh >> 1u;
-    let in_bounds = (qx < q_w) && (qy < q_h);
+    let in_bounds = (qx < (wp.ow >> 1u)) && (qy < (wp.oh >> 1u));
 
     var p_y0: u32 = 0u;
     var p_y1: u32 = 0u;
@@ -1337,109 +1883,277 @@ fn warp_fused_aligned(
         let ev01 = eval_pixel_flow(qf, px0, py1);
         let ev11 = eval_pixel_flow(qf, px1, py1);
 
-        let y00 = f_to_u8(synth_y_with_flow(ev00, px0, py0));
-        let y10 = f_to_u8(synth_y_with_flow(ev10, px1, py0));
-        let y01 = f_to_u8(synth_y_with_flow(ev01, px0, py1));
-        let y11 = f_to_u8(synth_y_with_flow(ev11, px1, py1));
-
         let sx = (f32(qx) + 0.5) * wp.scale_x - 0.5;
         let sy = (f32(qy) + 0.5) * wp.scale_y - 0.5;
-        let uv_f = synth_uv_with_flow(ev00, sx, sy);
-        let u_b = f_to_u8(uv_f.x);
-        let v_b = f_to_u8(uv_f.y);
+        let uv_f = fetch_mc_uv(ev00, sx, sy);
 
-        p_y0 = y00 | (y10 << 8u);
-        p_y1 = y01 | (y11 << 8u);
-        p_uv = u_b | (v_b << 8u);
+        p_y0 = f_to_u8(fetch_mc_y(ev00, px0, py0)) | (f_to_u8(fetch_mc_y(ev10, px1, py0)) << 8u);
+        p_y1 = f_to_u8(fetch_mc_y(ev01, px0, py1)) | (f_to_u8(fetch_mc_y(ev11, px1, py1)) << 8u);
+        p_uv = f_to_u8(uv_f.x) | (f_to_u8(uv_f.y) << 8u);
     }
 
-    sh_y0[lid] = p_y0;
-    sh_y1[lid] = p_y1;
-    sh_uv[lid] = p_uv;
-    workgroupBarrier();
-
-    if (in_bounds && ((qx & 1u) == 0u)) {
-        let oy0 = qy * 2u;
-        let y_u32_stride = wp.ow >> 2u;
-        let x_u32 = qx >> 1u;
-        let uv_base_u32 = wp.uv_byte_off >> 2u;
-
-        out_nv12[oy0 * y_u32_stride + x_u32] = p_y0 | (sh_y0[lid + 1u] << 16u);
-        out_nv12[(oy0 + 1u) * y_u32_stride + x_u32] = p_y1 | (sh_y1[lid + 1u] << 16u);
-        out_nv12[uv_base_u32 + qy * y_u32_stride + x_u32] = p_uv | (sh_uv[lid + 1u] << 16u);
-    }
+    pack_and_store_nv12(lid, in_bounds, qx, qy, p_y0, p_y1, p_uv, true);
 }
 
-// Fast spatial upscale + CAS sharpening only (for original frame when ow != sw || oh != sh, ow % 4 == 0)
-@compute @workgroup_size(16, 8, 1)
-fn upscale_only_aligned(
+@compute @workgroup_size(8, 8, 1)
+fn warp_aligned_sgsr(
+    @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
     let qx = gid.x;
     let qy = gid.y;
-    let q_w = wp.ow >> 1u;
-    let q_h = wp.oh >> 1u;
-    let in_bounds = (qx < q_w) && (qy < q_h);
+    let ox0 = qx * 2u;
+    let oy0 = qy * 2u;
+    let px0 = (f32(ox0) + 0.5) * wp.scale_x - 0.5;
+    let px1 = (f32(ox0 + 1u) + 0.5) * wp.scale_x - 0.5;
+    let py0 = (f32(oy0) + 0.5) * wp.scale_y - 0.5;
+    let py1 = (f32(oy0 + 1u) + 0.5) * wp.scale_y - 0.5;
+    let px_mid = 0.5 * (px0 + px1);
+    let py_mid = 0.5 * (py0 + py1);
+
+    if (wp.is_pass_b == 0u && cut_flag[0] == 0u) {
+        let qf = gather_quad_flow(px_mid, py_mid);
+        let ev = eval_pixel_flow(qf, px_mid, py_mid);
+        sh_flow[lid] = vec4f(ev.v.x, ev.v.y, ev.wt_b, select(ev.occ_factor, flt(-1.0), ev.hud));
+        sh_fb[lid] = ev.fb;
+    }
+    workgroupBarrier();
+
+    let ox_min = wid.x * 16u;
+    let oy_min = wid.y * 16u;
+    let fx_min = i32(floor((f32(ox_min) + 0.5) * wp.scale_x - 0.5));
+    let fx_max = i32(floor((f32(ox_min + 15u) + 0.5) * wp.scale_x - 0.5));
+    let fy_min = i32(floor((f32(oy_min) + 0.5) * wp.scale_y - 0.5));
+    let fy_max = i32(floor((f32(oy_min + 15u) + 0.5) * wp.scale_y - 0.5));
+    let base_ix = fx_min - 1;
+    let base_iy = fy_min - 1;
+    let tile_w = fx_max - fx_min + 4;
+    let tile_h = fy_max - fy_min + 4;
+    let tile_cnt = u32(min(tile_w * tile_h, 361));
+
+    tile_fill_y(wid, lid, base_ix, base_iy, tile_w, tile_cnt);
+    workgroupBarrier();
+
+    let in_bounds = (qx < (wp.ow >> 1u)) && (qy < (wp.oh >> 1u));
 
     var p_y0: u32 = 0u;
     var p_y1: u32 = 0u;
     var p_uv: u32 = 0u;
 
     if (in_bounds) {
-        let ox0 = qx * 2u;
-        let oy0 = qy * 2u;
-        let px0 = (f32(ox0) + 0.5) * wp.scale_x - 0.5;
-        let px1 = (f32(ox0 + 1u) + 0.5) * wp.scale_x - 0.5;
-        let py0 = (f32(oy0) + 0.5) * wp.scale_y - 0.5;
-        let py1 = (f32(oy0 + 1u) + 0.5) * wp.scale_y - 0.5;
-        let sx_step = wp.scale_x;
-        let sy_step = wp.scale_y;
-
-        let y00 = f_to_u8(cas_sharpen(
-            sample_easu_y(false, px0, py0),
-            sample_y0(px0, py0 - sy_step), sample_y0(px0, py0 + sy_step),
-            sample_y0(px0 - sx_step, py0), sample_y0(px0 + sx_step, py0),
-        ));
-        let y10 = f_to_u8(cas_sharpen(
-            sample_easu_y(false, px1, py0),
-            sample_y0(px1, py0 - sy_step), sample_y0(px1, py0 + sy_step),
-            sample_y0(px1 - sx_step, py0), sample_y0(px1 + sx_step, py0),
-        ));
-        let y01 = f_to_u8(cas_sharpen(
-            sample_easu_y(false, px0, py1),
-            sample_y0(px0, py1 - sy_step), sample_y0(px0, py1 + sy_step),
-            sample_y0(px0 - sx_step, py1), sample_y0(px0 + sx_step, py1),
-        ));
-        let y11 = f_to_u8(cas_sharpen(
-            sample_easu_y(false, px1, py1),
-            sample_y0(px1, py1 - sy_step), sample_y0(px1, py1 + sy_step),
-            sample_y0(px1 - sx_step, py1), sample_y0(px1 + sx_step, py1),
-        ));
+        let y00_f = tile_12tap(px0, py0, base_ix, base_iy, tile_w, true);
+        let y10_f = tile_12tap(px1, py0, base_ix, base_iy, tile_w, true);
+        let y01_f = tile_12tap(px0, py1, base_ix, base_iy, tile_w, true);
+        let y11_f = tile_12tap(px1, py1, base_ix, base_iy, tile_w, true);
 
         let sx = (f32(qx) + 0.5) * wp.scale_x - 0.5;
         let sy = (f32(qy) + 0.5) * wp.scale_y - 0.5;
-        let uv_f = sample_uv0(sx, sy);
-        p_y0 = y00 | (y10 << 8u);
-        p_y1 = y01 | (y11 << 8u);
+        var uv_f: vec2f;
+        if (wp.is_pass_b != 0u || cut_flag[0] != 0u) {
+            uv_f = select(sample_uv0(sx, sy), sample_uv1(sx, sy), wp.t_val > 0.5);
+        } else {
+            let ev = flow_eval_from_packed(sh_flow[lid], sh_fb[lid]);
+            uv_f = fetch_mc_uv(ev, sx, sy);
+        }
+
+        p_y0 = f_to_u8(y00_f) | (f_to_u8(y10_f) << 8u);
+        p_y1 = f_to_u8(y01_f) | (f_to_u8(y11_f) << 8u);
         p_uv = f_to_u8(uv_f.x) | (f_to_u8(uv_f.y) << 8u);
     }
 
-    sh_y0[lid] = p_y0;
-    sh_y1[lid] = p_y1;
-    sh_uv[lid] = p_uv;
+    pack_and_store_nv12(lid, in_bounds, qx, qy, p_y0, p_y1, p_uv, true);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn warp_aligned_fsr1(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let qx = gid.x;
+    let qy = gid.y;
+    let ox0 = qx * 2u;
+    let oy0 = qy * 2u;
+    let px0 = (f32(ox0) + 0.5) * wp.scale_x - 0.5;
+    let px1 = (f32(ox0 + 1u) + 0.5) * wp.scale_x - 0.5;
+    let py0 = (f32(oy0) + 0.5) * wp.scale_y - 0.5;
+    let py1 = (f32(oy0 + 1u) + 0.5) * wp.scale_y - 0.5;
+    let px_mid = 0.5 * (px0 + px1);
+    let py_mid = 0.5 * (py0 + py1);
+
+    if (wp.is_pass_b == 0u && cut_flag[0] == 0u) {
+        let qf = gather_quad_flow(px_mid, py_mid);
+        let ev = eval_pixel_flow(qf, px_mid, py_mid);
+        sh_flow[lid] = vec4f(ev.v.x, ev.v.y, ev.wt_b, select(ev.occ_factor, flt(-1.0), ev.hud));
+        sh_fb[lid] = ev.fb;
+    }
     workgroupBarrier();
 
-    if (in_bounds && ((qx & 1u) == 0u)) {
-        let oy0 = qy * 2u;
-        let y_u32_stride = wp.ow >> 2u;
-        let x_u32 = qx >> 1u;
-        let uv_base_u32 = wp.uv_byte_off >> 2u;
+    let ox_min = wid.x * 16u;
+    let oy_min = wid.y * 16u;
+    let fx_min = i32(floor((f32(ox_min) + 0.5) * wp.scale_x - 0.5));
+    let fx_max = i32(floor((f32(ox_min + 15u) + 0.5) * wp.scale_x - 0.5));
+    let fy_min = i32(floor((f32(oy_min) + 0.5) * wp.scale_y - 0.5));
+    let fy_max = i32(floor((f32(oy_min + 15u) + 0.5) * wp.scale_y - 0.5));
+    let base_ix = fx_min - 1;
+    let base_iy = fy_min - 1;
+    let tile_w = fx_max - fx_min + 4;
+    let tile_h = fy_max - fy_min + 4;
+    let tile_cnt = u32(min(tile_w * tile_h, 361));
 
-        out_nv12[oy0 * y_u32_stride + x_u32] = p_y0 | (sh_y0[lid + 1u] << 16u);
-        out_nv12[(oy0 + 1u) * y_u32_stride + x_u32] = p_y1 | (sh_y1[lid + 1u] << 16u);
-        out_nv12[uv_base_u32 + qy * y_u32_stride + x_u32] = p_uv | (sh_uv[lid + 1u] << 16u);
+    tile_fill_y(wid, lid, base_ix, base_iy, tile_w, tile_cnt);
+    workgroupBarrier();
+
+    let in_bounds = (qx < (wp.ow >> 1u)) && (qy < (wp.oh >> 1u));
+
+    var p_y0: u32 = 0u;
+    var p_y1: u32 = 0u;
+    var p_uv: u32 = 0u;
+
+    if (in_bounds) {
+        let y00_f = tile_12tap(px0, py0, base_ix, base_iy, tile_w, false);
+        let y10_f = tile_12tap(px1, py0, base_ix, base_iy, tile_w, false);
+        let y01_f = tile_12tap(px0, py1, base_ix, base_iy, tile_w, false);
+        let y11_f = tile_12tap(px1, py1, base_ix, base_iy, tile_w, false);
+
+        let sx = (f32(qx) + 0.5) * wp.scale_x - 0.5;
+        let sy = (f32(qy) + 0.5) * wp.scale_y - 0.5;
+        var uv_f: vec2f;
+        if (wp.is_pass_b != 0u || cut_flag[0] != 0u) {
+            uv_f = select(sample_uv0(sx, sy), sample_uv1(sx, sy), wp.t_val > 0.5);
+        } else {
+            let ev = flow_eval_from_packed(sh_flow[lid], sh_fb[lid]);
+            uv_f = fetch_mc_uv(ev, sx, sy);
+        }
+
+        if (wp.write_hi_y != 0u) {
+            textureStore(hi_y_out, vec2<i32>(i32(ox0), i32(oy0)), vec4<f32>(f32(y00_f), 0.0, 0.0, 1.0));
+            textureStore(hi_y_out, vec2<i32>(i32(ox0 + 1u), i32(oy0)), vec4<f32>(f32(y10_f), 0.0, 0.0, 1.0));
+            textureStore(hi_y_out, vec2<i32>(i32(ox0), i32(oy0 + 1u)), vec4<f32>(f32(y01_f), 0.0, 0.0, 1.0));
+            textureStore(hi_y_out, vec2<i32>(i32(ox0 + 1u), i32(oy0 + 1u)), vec4<f32>(f32(y11_f), 0.0, 0.0, 1.0));
+        } else {
+            p_y0 = f_to_u8(y00_f) | (f_to_u8(y10_f) << 8u);
+            p_y1 = f_to_u8(y01_f) | (f_to_u8(y11_f) << 8u);
+        }
+        p_uv = f_to_u8(uv_f.x) | (f_to_u8(uv_f.y) << 8u);
     }
+
+    pack_and_store_nv12(lid, in_bounds, qx, qy, p_y0, p_y1, p_uv, wp.write_hi_y == 0u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn warp_aligned_tsr(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let qx = gid.x;
+    let qy = gid.y;
+    let ox0 = qx * 2u;
+    let oy0 = qy * 2u;
+    let px0 = (f32(ox0) + 0.5) * wp.scale_x - 0.5;
+    let px1 = (f32(ox0 + 1u) + 0.5) * wp.scale_x - 0.5;
+    let py0 = (f32(oy0) + 0.5) * wp.scale_y - 0.5;
+    let py1 = (f32(oy0 + 1u) + 0.5) * wp.scale_y - 0.5;
+    let px_mid = 0.5 * (px0 + px1);
+    let py_mid = 0.5 * (py0 + py1);
+
+    if (wp.is_pass_b == 0u && cut_flag[0] == 0u) {
+        let qf = gather_quad_flow(px_mid, py_mid);
+        let ev_load = eval_pixel_flow(qf, px_mid, py_mid);
+        sh_flow[lid] = vec4f(ev_load.v.x, ev_load.v.y, ev_load.wt_b, select(ev_load.occ_factor, flt(-1.0), ev_load.hud));
+        sh_fb[lid] = ev_load.fb;
+    }
+    workgroupBarrier();
+
+    let ox_min = wid.x * 16u;
+    let oy_min = wid.y * 16u;
+    let fx_min = i32(floor((f32(ox_min) + 0.5) * wp.scale_x - 0.5));
+    let fx_max = i32(floor((f32(ox_min + 15u) + 0.5) * wp.scale_x - 0.5));
+    let fy_min = i32(floor((f32(oy_min) + 0.5) * wp.scale_y - 0.5));
+    let fy_max = i32(floor((f32(oy_min + 15u) + 0.5) * wp.scale_y - 0.5));
+    let base_ix = fx_min - 1;
+    let base_iy = fy_min - 1;
+    let tile_w = fx_max - fx_min + 4;
+    let tile_h = fy_max - fy_min + 4;
+    let tile_cnt = u32(min(tile_w * tile_h, 361));
+
+    tile_fill_y(wid, lid, base_ix, base_iy, tile_w, tile_cnt);
+    workgroupBarrier();
+
+    let in_bounds = (qx < (wp.ow >> 1u)) && (qy < (wp.oh >> 1u));
+
+    var p_y0: u32 = 0u;
+    var p_y1: u32 = 0u;
+    var p_uv: u32 = 0u;
+
+    if (in_bounds) {
+        var ev: FlowEval;
+        if (wp.is_pass_b == 0u && cut_flag[0] == 0u) {
+            ev = flow_eval_from_packed(sh_flow[lid], sh_fb[lid]);
+        } else {
+            let qf = gather_quad_flow(px_mid, py_mid);
+            ev = eval_pixel_flow(qf, px_mid, py_mid);
+        }
+
+        let sx = (f32(qx) + 0.5) * wp.scale_x - 0.5;
+        let sy = (f32(qy) + 0.5) * wp.scale_y - 0.5;
+        var uv_f = fetch_mc_uv(ev, sx, sy);
+
+        var y00_f = tile_12tap(px0, py0, base_ix, base_iy, tile_w, true);
+        var y10_f = tile_12tap(px1, py0, base_ix, base_iy, tile_w, true);
+        var y01_f = tile_12tap(px0, py1, base_ix, base_iy, tile_w, true);
+        var y11_f = tile_12tap(px1, py1, base_ix, base_iy, tile_w, true);
+
+        if (wp.hist_valid != 0u && cut_flag[0] == 0u && !ev.hud) {
+            let p_uv_q = vec2<f32>((f32(qx * 2u) + 1.0) * wp.inv_ow, (f32(qy * 2u) + 1.0) * wp.inv_oh);
+            var mv_px_q: vec2<f32>;
+            if (wp.is_pass_b != 0u) {
+                mv_px_q = vec2<f32>(ev.v) * wp.dt_hist;
+            } else {
+                mv_px_q = -vec2<f32>(ev.v) * wp.dt_hist;
+            }
+            let mv_uv = mv_px_q * vec2<f32>(wp.inv_sw, wp.inv_sh);
+            let hist_uv_q = p_uv_q + mv_uv;
+            if (hist_uv_q.x >= 0.0 && hist_uv_q.y >= 0.0 && hist_uv_q.x <= 1.0 && hist_uv_q.y <= 1.0) {
+                let w_hist = flt(0.85) * (flt(1.0) - ev.occ_factor);
+                let huv_quad = vec2f(textureSampleLevel(hist_uv_prev, samp_lin, hist_uv_q, 0.0).xy);
+                let huv_clamped = clamp_tsr_uv_nbr(ev, huv_quad, uv_f, sx, sy);
+                if (w_hist > flt(0.01)) {
+                    let p_uv_00 = vec2<f32>((f32(ox0) + 0.5) * wp.inv_ow, (f32(oy0) + 0.5) * wp.inv_oh);
+                    let hy4 = sample_catmull_rom_quad_y(p_uv_00 + mv_uv);
+                    let box_yc = compute_ycocg_box_tile(px_mid, py_mid, uv_f, base_ix, base_iy, tile_w);
+                    let shift_in = yuv_to_ycocg(flt(0.0), huv_clamped.x, huv_clamped.y).x;
+                    let shift_out = ycocg_to_y_unclamped(flt(0.0), box_yc.bmin.y, box_yc.bmin.z);
+                    let hy_c = clamp(
+                        clamp(hy4 + vec4f(shift_in), vec4f(box_yc.bmin.x), vec4f(box_yc.bmax.x)) + vec4f(shift_out),
+                        vec4f(flt(0.0)),
+                        vec4f(flt(1.0))
+                    );
+                    let omt_h = flt(1.0) - w_hist;
+                    y00_f = y00_f * omt_h + hy_c.x * w_hist;
+                    y10_f = y10_f * omt_h + hy_c.y * w_hist;
+                    y01_f = y01_f * omt_h + hy_c.z * w_hist;
+                    y11_f = y11_f * omt_h + hy_c.w * w_hist;
+                }
+                let w_uv = flt(0.75) * (flt(1.0) - ev.occ_factor);
+                uv_f = uv_f * (flt(1.0) - w_uv) + huv_clamped * w_uv;
+            }
+        }
+
+        textureStore(hist_y_curr, vec2<i32>(i32(ox0), i32(oy0)), vec4<f32>(f32(y00_f), 0.0, 0.0, 1.0));
+        textureStore(hist_y_curr, vec2<i32>(i32(ox0 + 1u), i32(oy0)), vec4<f32>(f32(y10_f), 0.0, 0.0, 1.0));
+        textureStore(hist_y_curr, vec2<i32>(i32(ox0), i32(oy0 + 1u)), vec4<f32>(f32(y01_f), 0.0, 0.0, 1.0));
+        textureStore(hist_y_curr, vec2<i32>(i32(ox0 + 1u), i32(oy0 + 1u)), vec4<f32>(f32(y11_f), 0.0, 0.0, 1.0));
+        textureStore(hist_uv_curr, vec2<i32>(i32(qx), i32(qy)), vec4<f32>(f32(uv_f.x), f32(uv_f.y), 0.0, 1.0));
+
+        p_y0 = f_to_u8(y00_f) | (f_to_u8(y10_f) << 8u);
+        p_y1 = f_to_u8(y01_f) | (f_to_u8(y11_f) << 8u);
+        p_uv = f_to_u8(uv_f.x) | (f_to_u8(uv_f.y) << 8u);
+    }
+
+    pack_and_store_nv12(lid, in_bounds, qx, qy, p_y0, p_y1, p_uv, true);
 }
 
 fn byte_at(byte_idx: u32) -> u32 {
@@ -1450,7 +2164,20 @@ fn byte_at(byte_idx: u32) -> u32 {
         let py = (f32(y) + 0.5) * wp.scale_y - 0.5;
         let qf = gather_quad_flow(px, py);
         let ev = eval_pixel_flow(qf, px, py);
-        return f_to_u8(synth_y_with_flow(ev, px, py));
+        var yf = synth_luma_pixel(ev, px, py);
+        if (wp.mode == 3u) {
+            let sx = (f32(x >> 1u) + 0.5) * wp.scale_x - 0.5;
+            let sy = (f32(y >> 1u) + 0.5) * wp.scale_y - 0.5;
+            let uv_f = fetch_mc_uv(ev, sx, sy);
+            let box_yc = compute_ycocg_box(ev, px, py, sx, sy);
+            yf = apply_tsr_y(ev, box_yc, yf, uv_f, x, y);
+            textureStore(hist_y_curr, vec2<i32>(i32(x), i32(y)), vec4<f32>(f32(yf), 0.0, 0.0, 1.0));
+        }
+        if (wp.write_hi_y != 0u) {
+            textureStore(hi_y_out, vec2<i32>(i32(x), i32(y)), vec4<f32>(f32(yf), 0.0, 0.0, 1.0));
+            return 0u;
+        }
+        return f_to_u8(yf);
     } else {
         let uvo = byte_idx - wp.uv_byte_off;
         let row_bytes = wp.ow;
@@ -1464,12 +2191,17 @@ fn byte_at(byte_idx: u32) -> u32 {
         let sy = (f32(cy) + 0.5) * wp.scale_y - 0.5;
         let qf = gather_quad_flow(px, py);
         let ev = eval_pixel_flow(qf, px, py);
-        let uv_f = synth_uv_with_flow(ev, sx, sy);
+        var uv_f = fetch_mc_uv(ev, sx, sy);
+        if (wp.mode == 3u) {
+            uv_f = apply_tsr_uv(ev, uv_f, cx, cy);
+            if (!is_v) {
+                textureStore(hist_uv_curr, vec2<i32>(i32(cx), i32(cy)), vec4<f32>(f32(uv_f.x), f32(uv_f.y), 0.0, 1.0));
+            }
+        }
         return f_to_u8(select(uv_f.x, uv_f.y, is_v));
     }
 }
 
-// General fallback for any even width where ow % 4 != 0
 @compute @workgroup_size(64, 1, 1)
 fn warp_fused_linear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx4 = gid.x;
@@ -1482,7 +2214,107 @@ fn warp_fused_linear(@builtin(global_invocation_id) gid: vec3<u32>) {
             packed = packed | ((byte_at(base + k) & 0xffu) << (k * 8u));
         }
     }
-    out_nv12[idx4] = packed;
+    if (wp.write_hi_y == 0u || base >= wp.uv_byte_off) {
+        out_nv12[idx4] = packed;
+    }
+}
+"#;
+
+const SHADER_RCAS_BODY: &str = r#"
+struct RcasParams {
+    ow: u32,
+    oh: u32,
+    total_y_u32: u32,
+    sharpness: f32,
+};
+
+@group(0) @binding(0) var<uniform> rp: RcasParams;
+@group(0) @binding(1) var hi_y_in: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> out_nv12: array<u32>;
+
+fn rcas_eval(c: flt, n: flt, s: flt, w: flt, e: flt) -> u32 {
+    let mx4 = max(max(n, s), max(w, e));
+    let mn4 = min(min(n, s), min(w, e));
+    let hit_min = min(mn4, c) / max(flt(4.0) * mx4, flt(1e-4));
+    let hit_max = (flt(1.0) - max(mx4, c)) / min(flt(4.0) * mn4 - flt(4.0), flt(-1e-4));
+    let lobe = clamp(min(hit_min, hit_max), flt(-0.1875), flt(0.0)) * flt(rp.sharpness);
+    let out_f = clamp((c + lobe * (n + s + w + e)) / (flt(1.0) + flt(4.0) * lobe), flt(0.0), flt(1.0));
+    return u32(round(f32(out_f) * 255.0));
+}
+
+var<workgroup> sh_rcas: array<flt, 340>;
+
+@compute @workgroup_size(8, 8, 1)
+fn rcas_aligned(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid2: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let bx = i32(wid.x * 32u);
+    let by = i32(wid.y * 8u);
+    let wi = i32(rp.ow);
+    let hi = i32(rp.oh);
+
+    for (var k: u32 = lid; k < 340u; k = k + 64u) {
+        let sy = i32(k / 34u);
+        let sx = i32(k) - sy * 34;
+        let gx = clamp(bx - 1 + sx, 0, wi - 1);
+        let gy = clamp(by - 1 + sy, 0, hi - 1);
+        sh_rcas[k] = flt(textureLoad(hi_y_in, vec2<i32>(gx, gy), 0).r);
+    }
+    workgroupBarrier();
+
+    let x0 = wid.x * 32u + lid2.x * 4u;
+    let y = wid.y * 8u + lid2.y;
+    if (x0 < rp.ow && y < rp.oh) {
+        let cx = lid2.x * 4u + 1u;
+        let row = (lid2.y + 1u) * 34u;
+        let row_n = lid2.y * 34u;
+        let row_s = (lid2.y + 2u) * 34u;
+
+        let p0 = rcas_eval(sh_rcas[row + cx],      sh_rcas[row_n + cx],      sh_rcas[row_s + cx],      sh_rcas[row + cx - 1u], sh_rcas[row + cx + 1u]);
+        let p1 = rcas_eval(sh_rcas[row + cx + 1u], sh_rcas[row_n + cx + 1u], sh_rcas[row_s + cx + 1u], sh_rcas[row + cx],      sh_rcas[row + cx + 2u]);
+        let p2 = rcas_eval(sh_rcas[row + cx + 2u], sh_rcas[row_n + cx + 2u], sh_rcas[row_s + cx + 2u], sh_rcas[row + cx + 1u], sh_rcas[row + cx + 3u]);
+        let p3 = rcas_eval(sh_rcas[row + cx + 3u], sh_rcas[row_n + cx + 3u], sh_rcas[row_s + cx + 3u], sh_rcas[row + cx + 2u], sh_rcas[row + cx + 4u]);
+
+        let packed = p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
+        let stride = rp.ow >> 2u;
+        out_nv12[y * stride + (x0 >> 2u)] = packed;
+    }
+}
+
+fn rcas_at(x: i32, y: i32) -> u32 {
+    let wi = i32(rp.ow) - 1;
+    let hi = i32(rp.oh) - 1;
+    let c = flt(textureLoad(hi_y_in, vec2<i32>(x, y), 0).r);
+    let n = flt(textureLoad(hi_y_in, vec2<i32>(x, max(y - 1, 0)), 0).r);
+    let s = flt(textureLoad(hi_y_in, vec2<i32>(x, min(y + 1, hi)), 0).r);
+    let w = flt(textureLoad(hi_y_in, vec2<i32>(max(x - 1, 0), y), 0).r);
+    let e = flt(textureLoad(hi_y_in, vec2<i32>(min(x + 1, wi), y), 0).r);
+    return rcas_eval(c, n, s, w, e);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn rcas_linear(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx4 = gid.x;
+    if (idx4 >= rp.total_y_u32) { return; }
+    let base = idx4 * 4u;
+    let total_y = rp.ow * rp.oh;
+    var packed: u32 = 0u;
+    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+        let bi = base + k;
+        if (bi < total_y) {
+            let y = i32(bi / rp.ow);
+            let x = i32(bi) - y * i32(rp.ow);
+            packed = packed | ((rcas_at(x, y) & 0xffu) << (k * 8u));
+        }
+    }
+    if (base + 4u <= total_y) {
+        out_nv12[idx4] = packed;
+    } else {
+        let mask = (1u << ((total_y - base) * 8u)) - 1u;
+        out_nv12[idx4] = (out_nv12[idx4] & ~mask) | packed;
+    }
 }
 "#;
 
@@ -1491,16 +2323,21 @@ pub struct GpuCtx {
     pub queue: wgpu::Queue,
     pub adapter_name: String,
     pub uses_f16: bool,
+    pub has_timestamps: bool,
+    timestamp_period_ns: f32,
     pyr_tex_fmt: wgpu::TextureFormat,
     flow_tex_fmt: wgpu::TextureFormat,
+    hist_y_fmt: wgpu::TextureFormat,
+    hist_uv_fmt: wgpu::TextureFormat,
     down_bgl: wgpu::BindGroupLayout,
     cen_bgl: wgpu::BindGroupLayout,
     cut_bgl: wgpu::BindGroupLayout,
     dir_bgl: wgpu::BindGroupLayout,
     mid_bgl: wgpu::BindGroupLayout,
     warp_bgl: wgpu::BindGroupLayout,
+    rcas_bgl: wgpu::BindGroupLayout,
     down2_pyr_pipe: wgpu::ComputePipeline,
-    census_5x5_pipe: wgpu::ComputePipeline,
+    census_3x3_pipe: wgpu::ComputePipeline,
     scene_cut_pipe: wgpu::ComputePipeline,
     coarse_l3_pipe: wgpu::ComputePipeline,
     refine_up_pipe: wgpu::ComputePipeline,
@@ -1508,15 +2345,21 @@ pub struct GpuCtx {
     mid_init_pipe: wgpu::ComputePipeline,
     mid_refine_pipe: wgpu::ComputePipeline,
     subpixel_mid_pipe: wgpu::ComputePipeline,
-    warp_aligned_pipe: wgpu::ComputePipeline,
-    upscale_aligned_pipe: wgpu::ComputePipeline,
+    warp_none_pipe: wgpu::ComputePipeline,
+    warp_sgsr_pipe: wgpu::ComputePipeline,
+    warp_fsr1_pipe: wgpu::ComputePipeline,
+    warp_tsr_pipe: wgpu::ComputePipeline,
     warp_linear_pipe: wgpu::ComputePipeline,
+    rcas_aligned_pipe: wgpu::ComputePipeline,
+    rcas_linear_pipe: wgpu::ComputePipeline,
 }
 
 impl GpuCtx {
     pub fn init() -> Result<Arc<Self>, String> {
         let backends = if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
+        } else if cfg!(target_os = "windows") {
+            wgpu::Backends::VULKAN | wgpu::Backends::DX12
         } else {
             wgpu::Backends::VULKAN
         };
@@ -1539,7 +2382,9 @@ impl GpuCtx {
 
         let avail_features = adapter.features();
         let use_f16 = avail_features.contains(wgpu::Features::SHADER_F16);
-        let has_tex_adapter = avail_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let has_tex_adapter =
+            avail_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let has_timestamps = avail_features.contains(wgpu::Features::TIMESTAMP_QUERY);
 
         let mut required_features = wgpu::Features::empty();
         if use_f16 {
@@ -1547,6 +2392,9 @@ impl GpuCtx {
         }
         if has_tex_adapter {
             required_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        }
+        if has_timestamps {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
 
         let (pyr_tex_fmt, pyr_wgsl_fmt) = if has_tex_adapter
@@ -1571,9 +2419,31 @@ impl GpuCtx {
             (wgpu::TextureFormat::Rgba16Float, "rgba16float")
         };
 
+        let (hist_y_fmt, hist_y_wgsl_fmt) = if has_tex_adapter
+            && adapter
+                .get_texture_format_features(wgpu::TextureFormat::R8Unorm)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        {
+            (wgpu::TextureFormat::R8Unorm, "r8unorm")
+        } else {
+            (pyr_tex_fmt, pyr_wgsl_fmt)
+        };
+
+        let (hist_uv_fmt, hist_uv_wgsl_fmt) = if has_tex_adapter
+            && adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rg8Unorm)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+        {
+            (wgpu::TextureFormat::Rg8Unorm, "rg8unorm")
+        } else {
+            (flow_tex_fmt, flow_wgsl_fmt)
+        };
+
         let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("vidboost-v2-gpu"),
+            label: Some("vidboost-v2.5-gpu"),
             required_features,
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
@@ -1582,37 +2452,33 @@ impl GpuCtx {
         }))
         .map_err(|e| format!("request_device failed: {e:?}"))?;
 
-        let down_src = build_shader_source(SHADER_DOWN_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt);
-        let cen_src = build_shader_source(SHADER_CENSUS_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt);
-        let cut_src = build_shader_source(SHADER_CUT_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt);
-        let flow_src = build_shader_source(SHADER_FLOW_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt);
-        let mid_src = build_shader_source(SHADER_MID_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt);
-        let warp_src = build_shader_source(SHADER_WARP_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt);
+        let timestamp_period_ns = if has_timestamps {
+            queue.get_timestamp_period()
+        } else {
+            0.0
+        };
 
-        let down_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("v2-down-shader"),
-            source: wgpu::ShaderSource::Wgsl(down_src.into()),
-        });
-        let cen_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("v2-census-shader"),
-            source: wgpu::ShaderSource::Wgsl(cen_src.into()),
-        });
-        let cut_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("v2-cut-shader"),
-            source: wgpu::ShaderSource::Wgsl(cut_src.into()),
-        });
-        let flow_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("v2-flow-shader"),
-            source: wgpu::ShaderSource::Wgsl(flow_src.into()),
-        });
-        let mid_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("v2-mid-shader"),
-            source: wgpu::ShaderSource::Wgsl(mid_src.into()),
-        });
-        let warp_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("v2-warp-shader"),
-            source: wgpu::ShaderSource::Wgsl(warp_src.into()),
-        });
+        let down_src = build_shader_source(SHADER_DOWN_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+        let cen_src = build_shader_source(SHADER_CENSUS_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+        let cut_src = build_shader_source(SHADER_CUT_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+        let flow_src = build_shader_source(SHADER_FLOW_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+        let mid_src = build_shader_source(SHADER_MID_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+        let warp_src = build_shader_source(SHADER_WARP_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+        let rcas_src = build_shader_source(SHADER_RCAS_BODY, use_f16, pyr_wgsl_fmt, flow_wgsl_fmt, hist_y_wgsl_fmt, hist_uv_wgsl_fmt);
+
+        let mk_mod = |lbl: &str, src: String| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(lbl),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            })
+        };
+        let down_mod = mk_mod("v25-down", down_src);
+        let cen_mod = mk_mod("v25-census", cen_src);
+        let cut_mod = mk_mod("v25-cut", cut_src);
+        let flow_mod = mk_mod("v25-flow", flow_src);
+        let mid_mod = mk_mod("v25-mid", mid_src);
+        let warp_mod = mk_mod("v25-warp", warp_src);
+        let rcas_mod = mk_mod("v25-rcas", rcas_src);
 
         let bgl_buf = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1701,7 +2567,7 @@ impl GpuCtx {
             bind_group_layouts: &[Some(&cen_bgl)],
             immediate_size: 0,
         });
-        let census_5x5_pipe = make_pipe(&cen_pl, &cen_mod, "census_3x3_packed");
+        let census_3x3_pipe = make_pipe(&cen_pl, &cen_mod, "census_3x3_packed");
 
         let cut_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cut_bgl"),
@@ -1728,6 +2594,9 @@ impl GpuCtx {
                 bgl_tex_f(3, false),
                 bgl_st_tex(4, flow_tex_fmt),
                 bgl_buf(5, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_tex_f(6, true),
+                bgl_tex_f(7, true),
+                bgl_samp(8),
             ],
         });
         let dir_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1750,6 +2619,9 @@ impl GpuCtx {
                 bgl_tex_f(5, false),
                 bgl_st_tex(6, flow_tex_fmt),
                 bgl_buf(7, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_tex_f(8, true),
+                bgl_tex_f(9, true),
+                bgl_samp(10),
             ],
         });
         let mid_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1774,7 +2646,12 @@ impl GpuCtx {
                 bgl_tex_f(7, true),
                 bgl_tex_f(8, true),
                 bgl_buf(9, wgpu::BufferBindingType::Storage { read_only: true }),
-                bgl_buf(10, wgpu::BufferBindingType::Storage { read_only: false }),
+                bgl_tex_f(10, true),
+                bgl_tex_f(11, true),
+                bgl_st_tex(12, hist_y_fmt),
+                bgl_st_tex(13, hist_uv_fmt),
+                bgl_st_tex(14, hist_y_fmt),
+                bgl_buf(15, wgpu::BufferBindingType::Storage { read_only: false }),
             ],
         });
         let warp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1782,25 +2659,48 @@ impl GpuCtx {
             bind_group_layouts: &[Some(&warp_bgl)],
             immediate_size: 0,
         });
-        let warp_aligned_pipe = make_pipe(&warp_pl, &warp_mod, "warp_fused_aligned");
-        let upscale_aligned_pipe = make_pipe(&warp_pl, &warp_mod, "upscale_only_aligned");
+        let warp_none_pipe = make_pipe(&warp_pl, &warp_mod, "warp_aligned_none");
+        let warp_sgsr_pipe = make_pipe(&warp_pl, &warp_mod, "warp_aligned_sgsr");
+        let warp_fsr1_pipe = make_pipe(&warp_pl, &warp_mod, "warp_aligned_fsr1");
+        let warp_tsr_pipe = make_pipe(&warp_pl, &warp_mod, "warp_aligned_tsr");
         let warp_linear_pipe = make_pipe(&warp_pl, &warp_mod, "warp_fused_linear");
+
+        let rcas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rcas_bgl"),
+            entries: &[
+                bgl_buf(0, wgpu::BufferBindingType::Uniform),
+                bgl_tex_f(1, false),
+                bgl_buf(2, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let rcas_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rcas_pl"),
+            bind_group_layouts: &[Some(&rcas_bgl)],
+            immediate_size: 0,
+        });
+        let rcas_aligned_pipe = make_pipe(&rcas_pl, &rcas_mod, "rcas_aligned");
+        let rcas_linear_pipe = make_pipe(&rcas_pl, &rcas_mod, "rcas_linear");
 
         Ok(Arc::new(Self {
             device,
             queue,
             adapter_name: info.name,
             uses_f16: use_f16,
+            has_timestamps,
+            timestamp_period_ns,
             pyr_tex_fmt,
             flow_tex_fmt,
+            hist_y_fmt,
+            hist_uv_fmt,
             down_bgl,
             cen_bgl,
             cut_bgl,
             dir_bgl,
             mid_bgl,
             warp_bgl,
+            rcas_bgl,
             down2_pyr_pipe,
-            census_5x5_pipe,
+            census_3x3_pipe,
             scene_cut_pipe,
             coarse_l3_pipe,
             refine_up_pipe,
@@ -1808,9 +2708,13 @@ impl GpuCtx {
             mid_init_pipe,
             mid_refine_pipe,
             subpixel_mid_pipe,
-            warp_aligned_pipe,
-            upscale_aligned_pipe,
+            warp_none_pipe,
+            warp_sgsr_pipe,
+            warp_fsr1_pipe,
+            warp_tsr_pipe,
             warp_linear_pipe,
+            rcas_aligned_pipe,
+            rcas_linear_pipe,
         }))
     }
 }
@@ -1838,6 +2742,8 @@ pub struct GpuSession {
     sh: usize,
     ow: usize,
     oh: usize,
+    upscale: UpscaleMode,
+    sharpness: f32,
     y_bytes: usize,
     out_nv12_bytes: usize,
     w1: u32,
@@ -1862,10 +2768,19 @@ pub struct GpuSession {
     mid_ref_bgs: [wgpu::BindGroup; 2],
     mid_subpx_bgs: [wgpu::BindGroup; 2],
     wp_buf: wgpu::Buffer,
-    warp_bgs: [wgpu::BindGroup; 2],
+    warp_bgs: [[wgpu::BindGroup; 2]; 2],
+    rcas_bg: wgpu::BindGroup,
     out_nv12: wgpu::Buffer,
     stg_nv12: wgpu::Buffer,
+    ts_query: Option<wgpu::QuerySet>,
+    ts_resolve: Option<wgpu::Buffer>,
+    ts_stg: Option<wgpu::Buffer>,
+    ts_prep_pending: bool,
+    ts_flow_pending: bool,
+    pub stats: GpuPassTimings,
     prev_slot: usize,
+    hist_slot: usize,
+    hist_valid: bool,
     _keep_sampler: wgpu::Sampler,
     _keep_textures: Vec<wgpu::Texture>,
     _keep_buffers: Vec<wgpu::Buffer>,
@@ -1876,7 +2791,15 @@ fn aligned_size(bytes: usize) -> u64 {
 }
 
 impl GpuSession {
-    pub fn new(ctx: Arc<GpuCtx>, sw: usize, sh: usize, ow: usize, oh: usize) -> Self {
+    pub fn new(
+        ctx: Arc<GpuCtx>,
+        sw: usize,
+        sh: usize,
+        ow: usize,
+        oh: usize,
+        upscale: UpscaleMode,
+        sharpness: f32,
+    ) -> Self {
         let dev = &ctx.device;
         let y_bytes = sw * sh;
         let out_nv12_bytes = nv12_size(ow, oh);
@@ -1896,7 +2819,7 @@ impl GpuSession {
         let bh3 = h3.div_ceil(4);
 
         let samp_lin = dev.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("v2_linear_clamp"),
+            label: Some("v25_linear_clamp"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -1971,7 +2894,6 @@ impl GpuSession {
             slots_uv[1].create_view(&Default::default()),
         ];
 
-        // 4-level Luma pyramid (L1, L2, L3) + 5x5 24-bit Census (L1, L2, L3) per slot
         let pyr_l1 = [
             mk_st_tex("pyr_l1_0", w1, h1, ctx.pyr_tex_fmt),
             mk_st_tex("pyr_l1_1", w1, h1, ctx.pyr_tex_fmt),
@@ -1998,32 +2920,13 @@ impl GpuSession {
             mk_st_tex("cen_l3_1", w3.div_ceil(4), h3, wgpu::TextureFormat::R32Uint),
         ];
 
-        let pv_l1 = [
-            pyr_l1[0].create_view(&Default::default()),
-            pyr_l1[1].create_view(&Default::default()),
-        ];
-        let pv_l2 = [
-            pyr_l2[0].create_view(&Default::default()),
-            pyr_l2[1].create_view(&Default::default()),
-        ];
-        let pv_l3 = [
-            pyr_l3[0].create_view(&Default::default()),
-            pyr_l3[1].create_view(&Default::default()),
-        ];
-        let cv_l1 = [
-            cen_l1[0].create_view(&Default::default()),
-            cen_l1[1].create_view(&Default::default()),
-        ];
-        let cv_l2 = [
-            cen_l2[0].create_view(&Default::default()),
-            cen_l2[1].create_view(&Default::default()),
-        ];
-        let cv_l3 = [
-            cen_l3[0].create_view(&Default::default()),
-            cen_l3[1].create_view(&Default::default()),
-        ];
+        let pv_l1 = [pyr_l1[0].create_view(&Default::default()), pyr_l1[1].create_view(&Default::default())];
+        let pv_l2 = [pyr_l2[0].create_view(&Default::default()), pyr_l2[1].create_view(&Default::default())];
+        let pv_l3 = [pyr_l3[0].create_view(&Default::default()), pyr_l3[1].create_view(&Default::default())];
+        let cv_l1 = [cen_l1[0].create_view(&Default::default()), cen_l1[1].create_view(&Default::default())];
+        let cv_l2 = [cen_l2[0].create_view(&Default::default()), cen_l2[1].create_view(&Default::default())];
+        let cv_l3 = [cen_l3[0].create_view(&Default::default()), cen_l3[1].create_view(&Default::default())];
 
-        // Flow textures in Rg16Float (or Rgba16Float fallback)
         let flow_l3 = mk_st_tex("flow_l3", bw3, bh3, ctx.flow_tex_fmt);
         let flow_l2_a = mk_st_tex("flow_l2_a", bw2, bh2, ctx.flow_tex_fmt);
         let flow_l2_b = mk_st_tex("flow_l2_b", bw2, bh2, ctx.flow_tex_fmt);
@@ -2039,6 +2942,31 @@ impl GpuSession {
         let fv_f1 = flow_f1.create_view(&Default::default());
         let fv_b1 = flow_b1.create_view(&Default::default());
         let fv_m1 = flow_m1.create_view(&Default::default());
+
+        // High-res optional buffers (only full-size when needed by fsr1+RCAS or tsr)
+        let (hw_rcas_w, hw_rcas_h) = if upscale == UpscaleMode::Fsr1 && sharpness > 0.0 {
+            (ow as u32, oh as u32)
+        } else {
+            (1, 1)
+        };
+        let hi_y = mk_st_tex("hi_y", hw_rcas_w, hw_rcas_h, ctx.hist_y_fmt);
+        let hi_y_view = hi_y.create_view(&Default::default());
+
+        let (hw_tsr_w, hw_tsr_h) = if upscale == UpscaleMode::Tsr {
+            (ow as u32, oh as u32)
+        } else {
+            (2, 2)
+        };
+        let hist_y = [
+            mk_st_tex("hist_y_0", hw_tsr_w, hw_tsr_h, ctx.hist_y_fmt),
+            mk_st_tex("hist_y_1", hw_tsr_w, hw_tsr_h, ctx.hist_y_fmt),
+        ];
+        let hist_uv = [
+            mk_st_tex("hist_uv_0", hw_tsr_w / 2, hw_tsr_h / 2, ctx.hist_uv_fmt),
+            mk_st_tex("hist_uv_1", hw_tsr_w / 2, hw_tsr_h / 2, ctx.hist_uv_fmt),
+        ];
+        let hv_y = [hist_y[0].create_view(&Default::default()), hist_y[1].create_view(&Default::default())];
+        let hv_uv = [hist_uv[0].create_view(&Default::default()), hist_uv[1].create_view(&Default::default())];
 
         let cut_flag = mk_storage("cut_flag", 16);
 
@@ -2087,22 +3015,10 @@ impl GpuSession {
                 label: Some("down_bg"),
                 layout: &ctx.down_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: u.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(src),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&samp_lin),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(dst_p),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&samp_lin) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst_p) },
                 ],
             })
         };
@@ -2111,18 +3027,9 @@ impl GpuSession {
                 label: Some("cen_bg"),
                 layout: &ctx.cen_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: u.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(src),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(dst_c),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(dst_c) },
                 ],
             })
         };
@@ -2160,176 +3067,78 @@ impl GpuSession {
                 label: Some("cut_bg"),
                 layout: &ctx.cut_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: cp_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(va),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(vb),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: cut_flag.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: cp_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(va) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(vb) },
+                    wgpu::BindGroupEntry { binding: 3, resource: cut_flag.as_entire_binding() },
                 ],
             })
         };
-        let cut_bgs = [
-            mk_cut_bg(&pv_l3[0], &pv_l3[1]),
-            mk_cut_bg(&pv_l3[1], &pv_l3[0]),
-        ];
+        let cut_bgs = [mk_cut_bg(&pv_l3[0], &pv_l3[1]), mk_cut_bg(&pv_l3[1], &pv_l3[0])];
 
         let dp_l3 = mk_uniform(
             "dir_l3",
-            bytemuck::bytes_of(&DirParams {
-                w: w3,
-                h: h3,
-                bw: bw3,
-                bh: bh3,
-                pbw: bw3,
-                pbh: bh3,
-                range: 6,
-                lambda: 4,
-            }),
+            bytemuck::bytes_of(&DirParams { w: w3, h: h3, bw: bw3, bh: bh3, pbw: bw3, pbh: bh3, range: 10, lambda: 4 }),
         );
         let dp_l2 = mk_uniform(
             "dir_l2",
-            bytemuck::bytes_of(&DirParams {
-                w: w2,
-                h: h2,
-                bw: bw2,
-                bh: bh2,
-                pbw: bw3,
-                pbh: bh3,
-                range: 2,
-                lambda: 4,
-            }),
+            bytemuck::bytes_of(&DirParams { w: w2, h: h2, bw: bw2, bh: bh2, pbw: bw3, pbh: bh3, range: 2, lambda: 4 }),
         );
         let dp_l1 = mk_uniform(
             "dir_l1",
-            bytemuck::bytes_of(&DirParams {
-                w: w1,
-                h: h1,
-                bw: bw1,
-                bh: bh1,
-                pbw: bw2,
-                pbh: bh2,
-                range: 2,
-                lambda: 4,
-            }),
+            bytemuck::bytes_of(&DirParams { w: w1, h: h1, bw: bw1, bh: bh1, pbw: bw2, pbh: bh2, range: 2, lambda: 4 }),
         );
 
-        let mk_dir_bg = |u: &wgpu::Buffer,
-                         ca: &wgpu::TextureView,
-                         cb: &wgpu::TextureView,
-                         pin: &wgpu::TextureView,
-                         pout: &wgpu::TextureView| {
+        let mk_dir_bg = |u: &wgpu::Buffer, ca: &wgpu::TextureView, cb: &wgpu::TextureView, pin: &wgpu::TextureView, pout: &wgpu::TextureView, pa: &wgpu::TextureView, pb: &wgpu::TextureView| {
             dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("dir_bg"),
                 layout: &ctx.dir_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: u.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(ca),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(cb),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(pin),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(pout),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: cut_flag.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ca) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(cb) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(pin) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(pout) },
+                    wgpu::BindGroupEntry { binding: 5, resource: cut_flag.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(pa) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(pb) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&samp_lin) },
                 ],
             })
         };
 
         let mk_dir_chain = |sa: usize, sb: usize, out_flow: &wgpu::TextureView| DirFlowChain {
-            bg_l3: mk_dir_bg(&dp_l3, &cv_l3[sa], &cv_l3[sb], &fv_l2_a, &fv_l3),
-            bg_l2_up: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l3, &fv_l2_a),
-            bg_l2_j1: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l2_a, &fv_l2_b),
-            bg_l1_up: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l2_b, &fv_l1_tmp),
-            bg_l1_j1: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l1_tmp, out_flow),
+            bg_l3: mk_dir_bg(&dp_l3, &cv_l3[sa], &cv_l3[sb], &fv_l2_a, &fv_l3, &pv_l3[sa], &pv_l3[sb]),
+            bg_l2_up: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l3, &fv_l2_a, &pv_l2[sa], &pv_l2[sb]),
+            bg_l2_j1: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l2_a, &fv_l2_b, &pv_l2[sa], &pv_l2[sb]),
+            bg_l1_up: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l2_b, &fv_l1_tmp, &pv_l1[sa], &pv_l1[sb]),
+            bg_l1_j1: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l1_tmp, out_flow, &pv_l1[sa], &pv_l1[sb]),
         };
-
-        let dir_chains_f = [
-            mk_dir_chain(0, 1, &fv_f1),
-            mk_dir_chain(1, 0, &fv_f1),
-        ];
-        let dir_chains_b = [
-            mk_dir_chain(1, 0, &fv_b1),
-            mk_dir_chain(0, 1, &fv_b1),
-        ];
+        let dir_chains_f = [mk_dir_chain(0, 1, &fv_f1), mk_dir_chain(1, 0, &fv_f1)];
+        let dir_chains_b = [mk_dir_chain(1, 0, &fv_b1), mk_dir_chain(0, 1, &fv_b1)];
 
         let mk_mid_bg = |sa: usize, sb: usize, min_v: &wgpu::TextureView, mout_v: &wgpu::TextureView| {
             dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mid_bg"),
                 layout: &ctx.mid_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: dp_l1.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&cv_l1[sa]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&cv_l1[sb]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&fv_f1),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&fv_b1),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(min_v),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(mout_v),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: cut_flag.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: dp_l1.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cv_l1[sa]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&cv_l1[sb]) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&fv_f1) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&fv_b1) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(min_v) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(mout_v) },
+                    wgpu::BindGroupEntry { binding: 7, resource: cut_flag.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&pv_l1[sa]) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&pv_l1[sb]) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&samp_lin) },
                 ],
             })
         };
-        let mid_init_bgs = [
-            mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1),
-            mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1),
-        ];
-        let mid_ref_bgs = [
-            mk_mid_bg(0, 1, &fv_m1, &fv_l1_tmp),
-            mk_mid_bg(1, 0, &fv_m1, &fv_l1_tmp),
-        ];
-        let mid_subpx_bgs = [
-            mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1),
-            mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1),
-        ];
+        let mid_init_bgs = [mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1), mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1)];
+        let mid_ref_bgs = [mk_mid_bg(0, 1, &fv_m1, &fv_l1_tmp), mk_mid_bg(1, 0, &fv_m1, &fv_l1_tmp)];
+        let mid_subpx_bgs = [mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1), mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1)];
 
         let out_nv12 = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("out_nv12"),
@@ -2345,67 +3154,87 @@ impl GpuSession {
         });
         let wp_buf = mk_uniform("wp_buf", bytemuck::bytes_of(&WarpParams::zeroed()));
 
-        let mk_warp_bg = |sa: usize, sb: usize| {
+        let mk_warp_bg = |sa: usize, sb: usize, hs: usize| {
+            let hc = 1 - hs;
             dev.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("warp_bg"),
                 layout: &ctx.warp_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wp_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&y_views[sa]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&y_views[sb]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&uv_views[sa]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&uv_views[sb]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&samp_lin),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&fv_f1),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&fv_b1),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(&fv_m1),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: cut_flag.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: out_nv12.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: wp_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&y_views[sa]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&y_views[sb]) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&uv_views[sa]) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&uv_views[sb]) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&samp_lin) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&fv_f1) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&fv_b1) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&fv_m1) },
+                    wgpu::BindGroupEntry { binding: 9, resource: cut_flag.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&hv_y[hs]) },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&hv_uv[hs]) },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&hv_y[hc]) },
+                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&hv_uv[hc]) },
+                    wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&hi_y_view) },
+                    wgpu::BindGroupEntry { binding: 15, resource: out_nv12.as_entire_binding() },
                 ],
             })
         };
-        let warp_bgs = [mk_warp_bg(0, 1), mk_warp_bg(1, 0)];
+        let warp_bgs = [
+            [mk_warp_bg(0, 1, 0), mk_warp_bg(0, 1, 1)],
+            [mk_warp_bg(1, 0, 0), mk_warp_bg(1, 0, 1)],
+        ];
 
-        let mut keep_textures = Vec::with_capacity(18);
+        let rp_buf = mk_uniform(
+            "rcas_params",
+            bytemuck::bytes_of(&RcasParams {
+                ow: ow as u32,
+                oh: oh as u32,
+                total_y_u32: (ow * oh).div_ceil(4) as u32,
+                sharpness: sharpness.clamp(0.0, 1.0),
+            }),
+        );
+        let rcas_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rcas_bg"),
+            layout: &ctx.rcas_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: rp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&hi_y_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: out_nv12.as_entire_binding() },
+            ],
+        });
+
+        let (ts_query, ts_resolve, ts_stg) = if ctx.has_timestamps {
+            let qs = dev.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("v25_ts_queries"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 10,
+            });
+            let res = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("v25_ts_resolve"),
+                size: 80,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let stg = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("v25_ts_stg"),
+                size: 80,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (Some(qs), Some(res), Some(stg))
+        } else {
+            (None, None, None)
+        };
+
+        let mut keep_textures = Vec::with_capacity(24);
         keep_textures.extend(pyr_l1);
         keep_textures.extend(pyr_l2);
         keep_textures.extend(pyr_l3);
         keep_textures.extend(cen_l1);
         keep_textures.extend(cen_l2);
         keep_textures.extend(cen_l3);
+        keep_textures.extend(hist_y);
+        keep_textures.extend(hist_uv);
         keep_textures.extend([
             flow_l3,
             flow_l2_a,
@@ -2414,9 +3243,10 @@ impl GpuSession {
             flow_f1,
             flow_b1,
             flow_m1,
+            hi_y,
         ]);
 
-        let keep_buffers = vec![dp1, dp2, dp3, cp_buf, dp_l3, dp_l2, dp_l1, cut_flag];
+        let keep_buffers = vec![dp1, dp2, dp3, cp_buf, dp_l3, dp_l2, dp_l1, cut_flag, rp_buf];
 
         Self {
             ctx,
@@ -2424,6 +3254,8 @@ impl GpuSession {
             sh,
             ow,
             oh,
+            upscale,
+            sharpness: sharpness.clamp(0.0, 1.0),
             y_bytes,
             out_nv12_bytes,
             w1,
@@ -2449,16 +3281,33 @@ impl GpuSession {
             mid_subpx_bgs,
             wp_buf,
             warp_bgs,
+            rcas_bg,
             out_nv12,
             stg_nv12,
+            ts_query,
+            ts_resolve,
+            ts_stg,
+            ts_prep_pending: false,
+            ts_flow_pending: false,
+            stats: GpuPassTimings::default(),
             prev_slot: 0,
+            hist_slot: 0,
+            hist_valid: false,
             _keep_sampler: samp_lin,
             _keep_textures: keep_textures,
             _keep_buffers: keep_buffers,
         }
     }
 
-    fn upload_and_prepare_slot(&self, slot: usize, f: &Frame) {
+    fn ts_writes(&self, begin: u32, end: u32) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.ts_query.as_ref().map(|qs| wgpu::ComputePassTimestampWrites {
+            query_set: qs,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(end),
+        })
+    }
+
+    fn upload_and_prepare_slot(&mut self, slot: usize, f: &Frame) {
         let sw = self.sw as u32;
         let sh = self.sh as u32;
         self.ctx.queue.write_texture(
@@ -2469,11 +3318,7 @@ impl GpuSession {
                 bytes_per_row: Some(sw),
                 rows_per_image: Some(sh),
             },
-            wgpu::Extent3d {
-                width: sw,
-                height: sh,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
         );
         self.ctx.queue.write_texture(
             self.slots_uv[slot].as_image_copy(),
@@ -2483,50 +3328,47 @@ impl GpuSession {
                 bytes_per_row: Some(self.w1 * 2),
                 rows_per_image: Some(self.h1),
             },
-            wgpu::Extent3d {
-                width: self.w1,
-                height: self.h1,
-                depth_or_array_layers: 1,
-            },
+            wgpu::Extent3d { width: self.w1, height: self.h1, depth_or_array_layers: 1 },
         );
 
         let bgs = &self.prep_bgs[slot];
         let mut enc = self
             .ctx
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("v2_prep_enc"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("v25_prep_enc") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("v2_prep_pass"),
-                timestamp_writes: None,
+                label: Some("v25_prep_pass"),
+                timestamp_writes: self.ts_writes(0, 1),
             });
             pass.set_pipeline(&self.ctx.down2_pyr_pipe);
             pass.set_bind_group(0, &bgs.down_l1, &[]);
-            pass.dispatch_workgroups(self.w1.div_ceil(16), self.h1.div_ceil(8), 1);
+            pass.dispatch_workgroups(self.w1.div_ceil(8), self.h1.div_ceil(8), 1);
 
             pass.set_bind_group(0, &bgs.down_l2, &[]);
-            pass.dispatch_workgroups(self.w2.div_ceil(16), self.h2.div_ceil(8), 1);
+            pass.dispatch_workgroups(self.w2.div_ceil(8), self.h2.div_ceil(8), 1);
 
             pass.set_bind_group(0, &bgs.down_l3, &[]);
-            pass.dispatch_workgroups(self.w3.div_ceil(16), self.h3.div_ceil(8), 1);
+            pass.dispatch_workgroups(self.w3.div_ceil(8), self.h3.div_ceil(8), 1);
 
-            pass.set_pipeline(&self.ctx.census_5x5_pipe);
+            pass.set_pipeline(&self.ctx.census_3x3_pipe);
             pass.set_bind_group(0, &bgs.cen_l1, &[]);
-            pass.dispatch_workgroups(self.w1.div_ceil(64), self.h1.div_ceil(8), 1);
+            pass.dispatch_workgroups(self.w1.div_ceil(32), self.h1.div_ceil(8), 1);
 
             pass.set_bind_group(0, &bgs.cen_l2, &[]);
-            pass.dispatch_workgroups(self.w2.div_ceil(64), self.h2.div_ceil(8), 1);
+            pass.dispatch_workgroups(self.w2.div_ceil(32), self.h2.div_ceil(8), 1);
 
             pass.set_bind_group(0, &bgs.cen_l3, &[]);
-            pass.dispatch_workgroups(self.w3.div_ceil(64), self.h3.div_ceil(8), 1);
+            pass.dispatch_workgroups(self.w3.div_ceil(32), self.h3.div_ceil(8), 1);
         }
         self.ctx.queue.submit(Some(enc.finish()));
+        self.ts_prep_pending = self.ts_query.is_some();
     }
 
     pub fn upload_prev(&mut self, f: &Frame) {
         self.prev_slot = 0;
+        self.hist_slot = 0;
+        self.hist_valid = false;
         self.upload_and_prepare_slot(0, f);
     }
 
@@ -2546,38 +3388,33 @@ impl GpuSession {
 
         pass.set_pipeline(&self.ctx.refine_up_pipe);
         pass.set_bind_group(0, &c.bg_l2_up, &[]);
-        pass.dispatch_workgroups(self.bw2.div_ceil(16), self.bh2.div_ceil(8), 1);
+        pass.dispatch_workgroups(self.bw2.div_ceil(8), self.bh2.div_ceil(8), 1);
 
         pass.set_pipeline(&self.ctx.refine_jacobi_pipe);
         pass.set_bind_group(0, &c.bg_l2_j1, &[]);
-        pass.dispatch_workgroups(self.bw2.div_ceil(16), self.bh2.div_ceil(8), 1);
+        pass.dispatch_workgroups(self.bw2.div_ceil(8), self.bh2.div_ceil(8), 1);
 
         pass.set_pipeline(&self.ctx.refine_up_pipe);
         pass.set_bind_group(0, &c.bg_l1_up, &[]);
-        pass.dispatch_workgroups(self.bw1.div_ceil(16), self.bh1.div_ceil(8), 1);
+        pass.dispatch_workgroups(self.bw1.div_ceil(8), self.bh1.div_ceil(8), 1);
 
         pass.set_pipeline(&self.ctx.refine_jacobi_pipe);
         pass.set_bind_group(0, &c.bg_l1_j1, &[]);
-        pass.dispatch_workgroups(self.bw1.div_ceil(16), self.bh1.div_ceil(8), 1);
+        pass.dispatch_workgroups(self.bw1.div_ceil(8), self.bh1.div_ceil(8), 1);
     }
 
-    /// Runs scene-cut gate + coarse-to-fine bidirectional flow up to 1/2 resolution (`L1`).
-    /// Split into two separate command buffer submissions (Forward, then Backward) so each
-    /// submission stays short (~2-4 ms) and never starves the desktop compositor on UHD 620.
-    pub fn estimate(&self) {
+    pub fn estimate(&mut self) {
         let s = self.prev_slot;
 
         // Submission 1: Hard Scene-Cut Gate + Forward Flow F_0to1 (L3 -> L2 -> L1)
         let mut enc_f = self
             .ctx
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("v2_flow_fwd_enc"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("v25_flow_fwd_enc") });
         {
             let mut pass = enc_f.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("v2_flow_fwd_pass"),
-                timestamp_writes: None,
+                label: Some("v25_flow_fwd_pass"),
+                timestamp_writes: self.ts_writes(2, 3),
             });
             pass.set_pipeline(&self.ctx.scene_cut_pipe);
             pass.set_bind_group(0, &self.cut_bgs[s], &[]);
@@ -2591,17 +3428,15 @@ impl GpuSession {
         let mut enc_b = self
             .ctx
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("v2_flow_bwd_enc"),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("v25_flow_bwd_enc") });
         {
             let mut pass = enc_b.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("v2_flow_bwd_pass"),
-                timestamp_writes: None,
+                label: Some("v25_flow_bwd_pass"),
+                timestamp_writes: self.ts_writes(4, 5),
             });
             self.dispatch_dir(&mut pass, &self.dir_chains_b[s]);
 
-            let wg1x = self.bw1.div_ceil(16);
+            let wg1x = self.bw1.div_ceil(8);
             let wg1y = self.bh1.div_ceil(8);
             pass.set_pipeline(&self.ctx.mid_init_pipe);
             pass.set_bind_group(0, &self.mid_init_bgs[s], &[]);
@@ -2616,10 +3451,10 @@ impl GpuSession {
             pass.dispatch_workgroups(wg1x, wg1y, 1);
         }
         self.ctx.queue.submit(Some(enc_b.finish()));
+        self.ts_flow_pending = self.ts_query.is_some();
     }
 
-    fn write_warp_params(&self, t: f32) {
-        let upscale = u32::from(self.ow > self.sw || self.oh > self.sh);
+    fn write_warp_params(&self, t: f32, dt_hist: f32, is_pass_b: bool, write_hi_y: bool) {
         let uv_byte_off = (self.ow * self.oh) as u32;
         let total_nv12_u32 = self.out_nv12_bytes.div_ceil(4) as u32;
         let wp = WarpParams {
@@ -2630,29 +3465,111 @@ impl GpuSession {
             bw1: self.bw1,
             bh1: self.bh1,
             t_val: t,
-            upscale,
+            dt_hist,
+            mode: self.upscale.as_u32(),
+            is_pass_b: u32::from(is_pass_b),
+            hist_valid: u32::from(self.hist_valid),
+            sharpness: self.sharpness,
             scale_x: self.sw as f32 / self.ow as f32,
             scale_y: self.sh as f32 / self.oh as f32,
             inv_sw: 1.0 / self.sw as f32,
             inv_sh: 1.0 / self.sh as f32,
             inv_scw: 1.0 / self.w1 as f32,
             inv_sch: 1.0 / self.h1 as f32,
+            inv_ow: 1.0 / self.ow as f32,
+            inv_oh: 1.0 / self.oh as f32,
             uv_byte_off,
             total_nv12_u32,
+            write_hi_y: u32::from(write_hi_y),
+            _pad0: 0,
         };
-        self.ctx
-            .queue
-            .write_buffer(&self.wp_buf, 0, bytemuck::bytes_of(&wp));
+        self.ctx.queue.write_buffer(&self.wp_buf, 0, bytemuck::bytes_of(&wp));
     }
 
-    fn readback_into(&self, enc: wgpu::CommandEncoder, out: &mut Frame) {
+    fn dispatch_and_readback(&mut self, t: f32, dt_hist: f32, is_pass_b: bool, out: &mut Frame) {
+        let run_rcas = self.upscale == UpscaleMode::Fsr1 && self.sharpness > 0.0;
+        self.write_warp_params(t, dt_hist, is_pass_b, run_rcas);
+
+        let slot = self.prev_slot;
+        let hslot = self.hist_slot;
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("v25_synth_enc") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("v25_warp_pass"),
+                timestamp_writes: self.ts_writes(6, 7),
+            });
+            if self.ow.is_multiple_of(4) && self.ow >= self.sw && self.oh >= self.sh {
+                let qw = (self.ow as u32 / 2).div_ceil(8);
+                let qh = (self.oh as u32 / 2).div_ceil(8);
+                let pipe = match self.upscale {
+                    UpscaleMode::None => &self.ctx.warp_none_pipe,
+                    UpscaleMode::Sgsr => &self.ctx.warp_sgsr_pipe,
+                    UpscaleMode::Fsr1 => &self.ctx.warp_fsr1_pipe,
+                    UpscaleMode::Tsr => &self.ctx.warp_tsr_pipe,
+                };
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &self.warp_bgs[slot][hslot], &[]);
+                pass.dispatch_workgroups(qw, qh, 1);
+            } else if self.ow.is_multiple_of(4) && self.upscale == UpscaleMode::None {
+                let qw = (self.ow as u32 / 2).div_ceil(8);
+                let qh = (self.oh as u32 / 2).div_ceil(8);
+                pass.set_pipeline(&self.ctx.warp_none_pipe);
+                pass.set_bind_group(0, &self.warp_bgs[slot][hslot], &[]);
+                pass.dispatch_workgroups(qw, qh, 1);
+            } else {
+                let total_u32 = self.out_nv12_bytes.div_ceil(4) as u32;
+                pass.set_pipeline(&self.ctx.warp_linear_pipe);
+                pass.set_bind_group(0, &self.warp_bgs[slot][hslot], &[]);
+                pass.dispatch_workgroups(total_u32.div_ceil(64), 1, 1);
+            }
+        }
+        if run_rcas {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("v25_rcas_pass"),
+                timestamp_writes: self.ts_writes(8, 9),
+            });
+            if self.ow.is_multiple_of(4) {
+                pass.set_pipeline(&self.ctx.rcas_aligned_pipe);
+                pass.set_bind_group(0, &self.rcas_bg, &[]);
+                pass.dispatch_workgroups((self.ow as u32).div_ceil(32), (self.oh as u32).div_ceil(8), 1);
+            } else {
+                let total_y_u32 = (self.ow * self.oh).div_ceil(4) as u32;
+                pass.set_pipeline(&self.ctx.rcas_linear_pipe);
+                pass.set_bind_group(0, &self.rcas_bg, &[]);
+                pass.dispatch_workgroups(total_y_u32.div_ceil(64), 1, 1);
+            }
+        }
+        enc.copy_buffer_to_buffer(
+            &self.out_nv12,
+            0,
+            &self.stg_nv12,
+            0,
+            aligned_size(self.out_nv12_bytes),
+        );
+
+        let record_ts = self.ts_query.is_some();
+        if let (Some(qs), Some(res), Some(stg)) = (&self.ts_query, &self.ts_resolve, &self.ts_stg) {
+            enc.resolve_query_set(qs, 0..10, res, 0);
+            enc.copy_buffer_to_buffer(res, 0, stg, 0, 80);
+        }
+
         let idx = self.ctx.queue.submit(Some(enc.finish()));
         let slice = self.stg_nv12.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
+        let ts_slice = self.ts_stg.as_ref().map(|b| {
+            let s = b.slice(..);
+            s.map_async(wgpu::MapMode::Read, |_| {});
+            s
+        });
+
         let _ = self.ctx.device.poll(wgpu::PollType::Wait {
             submission_index: Some(idx),
             timeout: None,
         });
+
         out.w = self.ow;
         out.h = self.oh;
         if out.data.len() != self.out_nv12_bytes {
@@ -2663,83 +3580,73 @@ impl GpuSession {
             out.data.copy_from_slice(&mapped[..self.out_nv12_bytes]);
         }
         self.stg_nv12.unmap();
-    }
 
-    /// Fused single-pass Warp + Joint-Bilateral Flow Upsample + Occlusion + HUD Lock + Upscale/CAS
-    /// directly into a pre-allocated NV12 `Frame` (zero heap allocations).
-    pub fn interpolate_at_into(&self, t: f32, out: &mut Frame) {
-        self.write_warp_params(t);
-        let slot = self.prev_slot;
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("v2_warp_enc"),
-            });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("v2_warp_pass"),
-                timestamp_writes: None,
-            });
-            if self.ow.is_multiple_of(4) {
-                let qw = (self.ow as u32 / 2).div_ceil(16);
-                let qh = (self.oh as u32 / 2).div_ceil(8);
-                pass.set_pipeline(&self.ctx.warp_aligned_pipe);
-                pass.set_bind_group(0, &self.warp_bgs[slot], &[]);
-                pass.dispatch_workgroups(qw, qh, 1);
-            } else {
-                let total_u32 = self.out_nv12_bytes.div_ceil(4) as u32;
-                pass.set_pipeline(&self.ctx.warp_linear_pipe);
-                pass.set_bind_group(0, &self.warp_bgs[slot], &[]);
-                pass.dispatch_workgroups(total_u32.div_ceil(64), 1, 1);
+        if record_ts {
+            if let (Some(ts_s), Some(stg)) = (ts_slice, &self.ts_stg) {
+                let raw = ts_s.get_mapped_range().unwrap();
+                let ticks: &[u64] = bytemuck::cast_slice(&raw);
+                let to_ms = |a: u64, b: u64| -> f64 {
+                    if b > a {
+                        (b - a) as f64 * self.ctx.timestamp_period_ns as f64 * 1e-6
+                    } else {
+                        0.0
+                    }
+                };
+                if self.ts_prep_pending {
+                    let p = to_ms(ticks[0], ticks[1]);
+                    self.stats.prep_ms += p;
+                    self.stats.max_single_pass_ms = self.stats.max_single_pass_ms.max(p);
+                    self.ts_prep_pending = false;
+                }
+                if self.ts_flow_pending {
+                    let ff = to_ms(ticks[2], ticks[3]);
+                    let fb = to_ms(ticks[4], ticks[5]);
+                    self.stats.flow_fwd_ms += ff;
+                    self.stats.flow_bwd_ms += fb;
+                    self.stats.max_single_pass_ms = self.stats.max_single_pass_ms.max(ff).max(fb);
+                    self.ts_flow_pending = false;
+                }
+                let wm = to_ms(ticks[6], ticks[7]);
+                if is_pass_b {
+                    self.stats.warp_b_ms += wm;
+                    self.stats.warp_b_samples += 1;
+                } else {
+                    self.stats.warp_a_ms += wm;
+                    self.stats.warp_a_samples += 1;
+                }
+                self.stats.max_single_pass_ms = self.stats.max_single_pass_ms.max(wm);
+                if run_rcas {
+                    let rm = to_ms(ticks[8], ticks[9]);
+                    self.stats.rcas_ms += rm;
+                    self.stats.max_single_pass_ms = self.stats.max_single_pass_ms.max(rm);
+                }
+                self.stats.samples += 1;
+                drop(raw);
+                stg.unmap();
             }
         }
-        enc.copy_buffer_to_buffer(
-            &self.out_nv12,
-            0,
-            &self.stg_nv12,
-            0,
-            aligned_size(self.out_nv12_bytes),
-        );
-        self.readback_into(enc, out);
+
+        if self.upscale == UpscaleMode::Tsr {
+            self.hist_slot = 1 - self.hist_slot;
+            self.hist_valid = true;
+        }
     }
 
-    /// Spatially upscales the `prev_slot` frame with FSR 1.0 EASU + CAS into `out` (used when `ow > sw || oh > sh`).
-    pub fn upscale_prev_into(&self, out: &mut Frame) {
-        self.write_warp_params(0.0);
-        let slot = self.prev_slot;
-        let mut enc = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("v2_upscale_enc"),
-            });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("v2_upscale_pass"),
-                timestamp_writes: None,
-            });
-            if self.ow.is_multiple_of(4) {
-                let qw = (self.ow as u32 / 2).div_ceil(16);
-                let qh = (self.oh as u32 / 2).div_ceil(8);
-                pass.set_pipeline(&self.ctx.upscale_aligned_pipe);
-                pass.set_bind_group(0, &self.warp_bgs[slot], &[]);
-                pass.dispatch_workgroups(qw, qh, 1);
-            } else {
-                // Fallback via CPU if odd-aligned width with upscale
-                let total_u32 = self.out_nv12_bytes.div_ceil(4) as u32;
-                pass.set_pipeline(&self.ctx.warp_linear_pipe);
-                pass.set_bind_group(0, &self.warp_bgs[slot], &[]);
-                pass.dispatch_workgroups(total_u32.div_ceil(64), 1, 1);
-            }
+    /// Pass A: Synthesizes interpolated (and optionally upscaled/TSR-accumulated) frame at `t` (`0 < t < 1`).
+    pub fn interpolate_at_into(&mut self, t: f32, dt_hist: f32, out: &mut Frame) {
+        self.dispatch_and_readback(t, dt_hist, false, out);
+    }
+
+    /// Pass B: Synthesizes original frame (`t = 0.0` for `prev_slot` or `t = 1.0` for `next_slot` with TSR history reprojection).
+    pub fn synthesize_original_into(&mut self, use_next_slot: bool, dt_hist: f32, out: &mut Frame) {
+        let t = if use_next_slot { 1.0 } else { 0.0 };
+        self.dispatch_and_readback(t, dt_hist, true, out);
+    }
+
+    /// Marks static frame pair in TSR mode so history stays valid without running flow.
+    pub fn notify_static_cut_reset(&mut self) {
+        if self.upscale == UpscaleMode::Tsr {
+            self.hist_valid = true;
         }
-        enc.copy_buffer_to_buffer(
-            &self.out_nv12,
-            0,
-            &self.stg_nv12,
-            0,
-            aligned_size(self.out_nv12_bytes),
-        );
-        self.readback_into(enc, out);
     }
 }

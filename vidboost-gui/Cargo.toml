@@ -1,0 +1,20 @@
+[package]
+name = "vidboost-gui"
+version = "2.9.0"
+edition = "2021"
+description = "Cross-platform responsive GUI for ChronoSR / vidboost v2.9"
+
+[dependencies]
+vidboost = { path = "../vidboost" }
+crossbeam-channel = "0.5"
+eframe = { version = "0.38.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+rfd = "0.18.0"

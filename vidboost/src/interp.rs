@@ -1,14 +1,15 @@
-//! Native v2.0 motion-compensated frame interpolation & upscaling (NV12, CPU fallback):
+//! Native v2.5 motion-compensated frame interpolation & super-resolution (NV12, CPU fallback):
 //!   1. Contiguous NV12 frame layout (Y plane + interleaved UV plane, 1.5 bytes/px) with zero-alloc read_into
-//!   2. 4-level Luma-only pyramid (L0 1/1 -> L1 1/2 -> L2 1/4 -> L3 1/8)
+//!   2. 4-level Luma-only pyramid at low-res input dimensions (L0 1/1 -> L1 1/2 -> L2 1/4 -> L3 1/8)
 //!   3. Hard Scene-Cut Gate on 1/8 Luma level (MAD + 16-bin Luma histogram diff)
-//!   4. 5x5 24-bit Census Transform + Hamming distance matching (`count_ones`)
-//!   5. Coarse-to-fine Bidirectional Flow (`F_0to1`, `F_1to0`) solved up to 1/2 resolution (`L1`) with sub-pixel parabolic fit
-//!   6. Fused Warp: Joint-Bilateral Flow Upsample guided by full-res Luma edges, Forward-Backward Occlusion Mask,
-//!      4x4 Static-Region / HUD Lock, and optional Edge-Directed Upscale + CAS sharpening
+//!   4. 4x-packed 3x3 (8-bit) Census Transform + Hamming distance matching (`count_ones`)
+//!   5. Coarse-to-fine Bidirectional Flow (`F_0to1`, `F_1to0`, `F_mid`) solved up to 1/2 resolution (`L1`)
+//!   6. Fused Synthesis & Upscaling (`none`, `sgsr`, `fsr1`, `tsr` with YCoCg clamping & history reprojection)
 
 use rayon::prelude::*;
 use std::io::{self, Read, Write};
+
+use crate::upscale::{self, CpuTsrHistory, UpscaleMode};
 
 #[inline]
 pub fn nv12_size(w: usize, h: usize) -> usize {
@@ -92,8 +93,6 @@ pub struct MotionField {
 }
 
 /// Fast strided luma check to bypass work on duplicate/static gameplay frames.
-/// Requires both whole-frame mean abs diff < 0.25 AND every 64x64 tile mean <= 1.5
-/// so a small moving object on a static background is not frozen.
 pub fn frame_is_static(a: &Frame, b: &Frame) -> bool {
     if a.w != b.w || a.h != b.h || a.w == 0 || a.h == 0 {
         return false;
@@ -129,8 +128,8 @@ pub fn frame_is_static(a: &Frame, b: &Frame) -> bool {
     true
 }
 
-const RANGE_L3: i32 = 6; // +-6 px at 1/8 scale = +-48 px at full resolution
-const CENSUS_DEADZONE: i32 = 1; // reject +-1 quantization flicker while preserving gentle gradients
+const RANGE_L3: i32 = 10; // +-10 px at 1/8 scale = +-80 px at full resolution
+const CENSUS_DEADZONE: i32 = 2;
 
 fn down2(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
     let nw = (w / 2).max(1);
@@ -244,7 +243,6 @@ fn load_packed_row(cen: &[u32], pw: usize, x: usize, y: usize, cw: usize) -> u32
     }
 }
 
-/// 4x4 packed 3x3 Census Hamming matching cost (`count_ones(c0 ^ c1)`) around block `(bx, by)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn census_hamming_4x4(
@@ -288,15 +286,49 @@ fn median4(a: (i32, i32), b: (i32, i32), c: (i32, i32), d: (i32, i32)) -> (i32, 
 }
 
 #[inline]
-fn reg_cost(hamming: u32, v: (i32, i32), med: (i32, i32), lambda: u32) -> u32 {
+#[allow(clippy::too_many_arguments)]
+fn luma_sad_4x4(
+    pa: &[u8],
+    pb: &[u8],
+    w: usize,
+    h: usize,
+    a0x: i32,
+    a0y: i32,
+    b0x: i32,
+    b0y: i32,
+) -> u32 {
+    let wi = w as i32 - 1;
+    let hi = h as i32 - 1;
+    let mut sum = 0u32;
+    for dy in [1i32, 2i32] {
+        let ay = (a0y + dy).clamp(0, hi) as usize * w;
+        let by = (b0y + dy).clamp(0, hi) as usize * w;
+        for dx in [1i32, 2i32] {
+            let ax = (a0x + dx).clamp(0, wi) as usize;
+            let bx = (b0x + dx).clamp(0, wi) as usize;
+            sum += pa[ay + ax].abs_diff(pb[by + bx]) as u32;
+        }
+    }
+    (sum * 3) >> 3
+}
+
+#[inline]
+fn reg_cost(hamming: u32, sad: u32, v: (i32, i32), med: (i32, i32), lambda: u32) -> u32 {
     if hamming == u32::MAX {
         return u32::MAX;
     }
     let smooth = lambda * (v.0.abs_diff(med.0) + v.1.abs_diff(med.1));
-    hamming.saturating_add(smooth)
+    hamming.saturating_add(sad).saturating_add(smooth)
 }
 
-fn coarse_dir_l3(ca: &[u32], cb: &[u32], w: usize, h: usize) -> (Vec<(i32, i32)>, usize, usize) {
+fn coarse_dir_l3(
+    ca: &[u32],
+    cb: &[u32],
+    pa: &[u8],
+    pb: &[u8],
+    w: usize,
+    h: usize,
+) -> (Vec<(i32, i32)>, usize, usize) {
     let bw = w.div_ceil(4);
     let bh = h.div_ceil(4);
     let vecs = (0..bw * bh)
@@ -305,7 +337,12 @@ fn coarse_dir_l3(ca: &[u32], cb: &[u32], w: usize, h: usize) -> (Vec<(i32, i32)>
             let (bi, bj) = (i % bw, i / bw);
             let (bx, by) = (bi * 4, bj * 4);
             let mut best = (0, 0);
-            let mut best_cost = census_hamming_4x4(ca, cb, w, h, bx, by, 0, 0);
+            let h0 = census_hamming_4x4(ca, cb, w, h, bx, by, 0, 0);
+            let mut best_cost = if h0 == u32::MAX {
+                u32::MAX
+            } else {
+                h0.saturating_add(luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32, by as i32))
+            };
             for vy in -RANGE_L3..=RANGE_L3 {
                 for vx in -RANGE_L3..=RANGE_L3 {
                     if vx == 0 && vy == 0 {
@@ -315,8 +352,9 @@ fn coarse_dir_l3(ca: &[u32], cb: &[u32], w: usize, h: usize) -> (Vec<(i32, i32)>
                     if s == u32::MAX {
                         continue;
                     }
+                    let sad = luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + vx, by as i32 + vy);
                     let pen = 2 * (vx.unsigned_abs() + vy.unsigned_abs());
-                    let c = s.saturating_add(pen);
+                    let c = s.saturating_add(sad).saturating_add(pen);
                     if c < best_cost {
                         best_cost = c;
                         best = (vx, vy);
@@ -333,6 +371,8 @@ fn coarse_dir_l3(ca: &[u32], cb: &[u32], w: usize, h: usize) -> (Vec<(i32, i32)>
 fn refine_dir_level(
     ca: &[u32],
     cb: &[u32],
+    pa: &[u8],
+    pb: &[u8],
     w: usize,
     h: usize,
     prev: &[(i32, i32)],
@@ -363,12 +403,13 @@ fn refine_dir_level(
                 if cands[..k].contains(&cand) {
                     continue;
                 }
-                let c = reg_cost(
-                    census_hamming_4x4(ca, cb, w, h, bx, by, cand.0, cand.1),
-                    cand,
-                    med,
-                    4,
-                );
+                let hm = census_hamming_4x4(ca, cb, w, h, bx, by, cand.0, cand.1);
+                let sad = if hm == u32::MAX {
+                    0
+                } else {
+                    luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + cand.0, by as i32 + cand.1)
+                };
+                let c = reg_cost(hm, sad, cand, med, 4);
                 if c < best_cost {
                     best_cost = c;
                     best = cand;
@@ -377,24 +418,31 @@ fn refine_dir_level(
             let seed = best;
             for (dx, dy) in [(-2, 0), (2, 0), (0, -2), (0, 2)] {
                 let v = (seed.0 + dx, seed.1 + dy);
-                let c = reg_cost(census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1), v, med, 4);
+                let hm = census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1);
+                let sad = if hm == u32::MAX {
+                    0
+                } else {
+                    luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + v.0, by as i32 + v.1)
+                };
+                let c = reg_cost(hm, sad, v, med, 4);
                 if c < best_cost {
                     best_cost = c;
                     best = v;
                 }
             }
             let seed1 = best;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let v = (seed1.0 + dx, seed1.1 + dy);
-                    let c = reg_cost(census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1), v, med, 4);
-                    if c < best_cost {
-                        best_cost = c;
-                        best = v;
-                    }
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let v = (seed1.0 + dx, seed1.1 + dy);
+                let hm = census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1);
+                let sad = if hm == u32::MAX {
+                    0
+                } else {
+                    luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + v.0, by as i32 + v.1)
+                };
+                let c = reg_cost(hm, sad, v, med, 4);
+                if c < best_cost {
+                    best_cost = c;
+                    best = v;
                 }
             }
             best
@@ -414,41 +462,43 @@ fn refine_dir_level(
                 let ve = cur[bj * bw + (bi + 1).min(bw - 1)];
                 let med = median4(vn, vs, vw, ve);
                 let mut best = c0;
-                let mut best_cost = reg_cost(
-                    census_hamming_4x4(ca, cb, w, h, bx, by, c0.0, c0.1),
-                    c0,
-                    med,
-                    4,
-                );
+                let hm0 = census_hamming_4x4(ca, cb, w, h, bx, by, c0.0, c0.1);
+                let sad0 = if hm0 == u32::MAX {
+                    0
+                } else {
+                    luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + c0.0, by as i32 + c0.1)
+                };
+                let mut best_cost = reg_cost(hm0, sad0, c0, med, 4);
                 let jcands = [vn, vs, vw, ve, (0, 0)];
                 for (k, &cand) in jcands.iter().enumerate() {
                     if cand == c0 || jcands[..k].contains(&cand) {
                         continue;
                     }
-                    let c = reg_cost(
-                        census_hamming_4x4(ca, cb, w, h, bx, by, cand.0, cand.1),
-                        cand,
-                        med,
-                        4,
-                    );
+                    let hm = census_hamming_4x4(ca, cb, w, h, bx, by, cand.0, cand.1);
+                    let sad = if hm == u32::MAX {
+                        0
+                    } else {
+                        luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + cand.0, by as i32 + cand.1)
+                    };
+                    let c = reg_cost(hm, sad, cand, med, 4);
                     if c < best_cost {
                         best_cost = c;
                         best = cand;
                     }
                 }
                 let seed = best;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let v = (seed.0 + dx, seed.1 + dy);
-                        let c =
-                            reg_cost(census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1), v, med, 4);
-                        if c < best_cost {
-                            best_cost = c;
-                            best = v;
-                        }
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let v = (seed.0 + dx, seed.1 + dy);
+                    let hm = census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1);
+                    let sad = if hm == u32::MAX {
+                        0
+                    } else {
+                        luma_sad_4x4(pa, pb, w, h, bx as i32, by as i32, bx as i32 + v.0, by as i32 + v.1)
+                    };
+                    let c = reg_cost(hm, sad, v, med, 4);
+                    if c < best_cost {
+                        best_cost = c;
+                        best = v;
                     }
                 }
                 best
@@ -459,64 +509,13 @@ fn refine_dir_level(
     (cur, bw, bh)
 }
 
-/// Parabolic sub-pixel polish at L1 (`1/2` resolution) using 4 cardinal Census costs.
-fn subpixel_polish_l1(
-    ca: &[u32],
-    cb: &[u32],
-    w: usize,
-    h: usize,
-    flow: &[(i32, i32)],
-    bw: usize,
-    bh: usize,
-) -> Vec<(f32, f32)> {
-    (0..bw * bh)
-        .into_par_iter()
-        .map(|i| {
-            let (bi, bj) = (i % bw, i / bw);
-            let (bx, by) = (bi * 4, bj * 4);
-            let v = flow[i];
-            if v == (0, 0) {
-                return (0.0, 0.0);
-            }
-            let c0 = census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1);
-            if c0 == u32::MAX {
-                return (v.0 as f32, v.1 as f32);
-            }
-            let cl = census_hamming_4x4(ca, cb, w, h, bx, by, v.0 - 1, v.1);
-            let cr = census_hamming_4x4(ca, cb, w, h, bx, by, v.0 + 1, v.1);
-            let cu = census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1 - 1);
-            let cd = census_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1 + 1);
-            let dx = if cl != u32::MAX && cr != u32::MAX && cl >= c0 && cr >= c0 {
-                let denom = (cl + cr) as f32 - 2.0 * c0 as f32;
-                if denom > 1.0 {
-                    (0.5 * (cl as f32 - cr as f32) / denom).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            let dy = if cu != u32::MAX && cd != u32::MAX && cu >= c0 && cd >= c0 {
-                let denom = (cu + cd) as f32 - 2.0 * c0 as f32;
-                if denom > 1.0 {
-                    (0.5 * (cu as f32 - cd as f32) / denom).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            (v.0 as f32 + dx, v.1 as f32 + dy)
-        })
-        .collect()
-}
-
-/// Symmetric 4x4 packed 3x3 Census Hamming cost at midpoint `(bx, by)` in L1 pixels.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn census_sym_hamming_4x4(
     ca: &[u32],
     cb: &[u32],
+    pa: &[u8],
+    pb: &[u8],
     w: usize,
     h: usize,
     bx: usize,
@@ -550,14 +549,15 @@ fn census_sym_hamming_4x4(
         let b_row = load_packed_row(cb, pw, b0x as usize, b0y as usize + r, cw);
         s += (a_row ^ b_row).count_ones();
     }
-    s
+    s.saturating_add(luma_sad_4x4(pa, pb, w, h, a0x, a0y, b0x, b0y))
 }
 
-/// Solves symmetric midpoint flow at L1 (`1/2` res) by advecting F_0to1 and -F_1to0 + Jacobi + sub-pixel polish.
 #[allow(clippy::too_many_arguments)]
 fn solve_midpoint_l1(
     ca: &[u32],
     cb: &[u32],
+    pa: &[u8],
+    pb: &[u8],
     w: usize,
     h: usize,
     f1: &[(i32, i32)],
@@ -572,7 +572,6 @@ fn solve_midpoint_l1(
             let (bx, by) = (bi * 4, bj * 4);
             let fc = f1[i];
             let bc = b1[i];
-            // Advect F from A to midpoint and B from B to midpoint (1 L1 block = 4 L1 px -> /8 for half-step)
             let afx = (bi as i32 - fc.0 / 8).clamp(0, bw as i32 - 1) as usize;
             let afy = (bj as i32 - fc.1 / 8).clamp(0, bh as i32 - 1) as usize;
             let abx = (bi as i32 - bc.0 / 8).clamp(0, bw as i32 - 1) as usize;
@@ -607,7 +606,7 @@ fn solve_midpoint_l1(
                 if cands[..k].contains(&cand) {
                     continue;
                 }
-                let s = census_sym_hamming_4x4(ca, cb, w, h, bx, by, cand.0, cand.1);
+                let s = census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, cand.0, cand.1);
                 if s < best_cost {
                     best_cost = s;
                     best = cand;
@@ -617,7 +616,6 @@ fn solve_midpoint_l1(
         })
         .collect();
 
-    // 1 Jacobi spatial propagation + +-1 diamond polish
     mid = (0..bw * bh)
         .into_par_iter()
         .map(|i| {
@@ -631,7 +629,8 @@ fn solve_midpoint_l1(
             let med = median4(vn, vs, vw, ve);
             let mut best = c0;
             let mut best_cost = reg_cost(
-                census_sym_hamming_4x4(ca, cb, w, h, bx, by, c0.0, c0.1),
+                census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, c0.0, c0.1),
+                0,
                 c0,
                 med,
                 4,
@@ -641,7 +640,8 @@ fn solve_midpoint_l1(
                     continue;
                 }
                 let c = reg_cost(
-                    census_sym_hamming_4x4(ca, cb, w, h, bx, by, cand.0, cand.1),
+                    census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, cand.0, cand.1),
+                    0,
                     cand,
                     med,
                     4,
@@ -655,7 +655,8 @@ fn solve_midpoint_l1(
             for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
                 let v = (seed.0 + dx, seed.1 + dy);
                 let c = reg_cost(
-                    census_sym_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1),
+                    census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, v.0, v.1),
+                    0,
                     v,
                     med,
                     4,
@@ -669,7 +670,6 @@ fn solve_midpoint_l1(
         })
         .collect();
 
-    // Parabolic subpixel polish on symmetric cost
     (0..bw * bh)
         .into_par_iter()
         .map(|i| {
@@ -679,14 +679,14 @@ fn solve_midpoint_l1(
             if v == (0, 0) {
                 return (0.0, 0.0);
             }
-            let c0 = census_sym_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1);
+            let c0 = census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, v.0, v.1);
             if c0 == u32::MAX {
                 return (v.0 as f32, v.1 as f32);
             }
-            let cl = census_sym_hamming_4x4(ca, cb, w, h, bx, by, v.0 - 1, v.1);
-            let cr = census_sym_hamming_4x4(ca, cb, w, h, bx, by, v.0 + 1, v.1);
-            let cu = census_sym_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1 - 1);
-            let cd = census_sym_hamming_4x4(ca, cb, w, h, bx, by, v.0, v.1 + 1);
+            let cl = census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, v.0 - 1, v.1);
+            let cr = census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, v.0 + 1, v.1);
+            let cu = census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, v.0, v.1 - 1);
+            let cd = census_sym_hamming_4x4(ca, cb, pa, pb, w, h, bx, by, v.0, v.1 + 1);
             let dx = if cl != u32::MAX && cr != u32::MAX && cl >= c0 && cr >= c0 {
                 let denom = (cl + cr) as f32 - 2.0 * c0 as f32;
                 if denom > 1.0 {
@@ -742,20 +742,17 @@ pub fn estimate(a: &Frame, b: &Frame) -> MotionField {
     let ca1 = census_3x3_packed(&a1, w1, h1);
     let cb1 = census_3x3_packed(&b1, w1, h1);
 
-    // Forward flow F_0to1: L3 -> L2 -> L1 (stop at 1/2 resolution)
-    let (f3, bw3, bh3) = coarse_dir_l3(&ca3, &cb3, w3, h3);
-    let (f2, bw2, bh2) = refine_dir_level(&ca2, &cb2, w2, h2, &f3, bw3, bh3, 1);
-    let (f1_i, _, _) = refine_dir_level(&ca1, &cb1, w1, h1, &f2, bw2, bh2, 1);
-    let flow_f1 = subpixel_polish_l1(&ca1, &cb1, w1, h1, &f1_i, bw1, bh1);
+    let (f3, bw3, bh3) = coarse_dir_l3(&ca3, &cb3, &a3, &b3, w3, h3);
+    let (f2, bw2, bh2) = refine_dir_level(&ca2, &cb2, &a2, &b2, w2, h2, &f3, bw3, bh3, 1);
+    let (f1_i, _, _) = refine_dir_level(&ca1, &cb1, &a1, &b1, w1, h1, &f2, bw2, bh2, 1);
 
-    // Backward flow F_1to0: L3 -> L2 -> L1 (stop at 1/2 resolution)
-    let (b3_f, _, _) = coarse_dir_l3(&cb3, &ca3, w3, h3);
-    let (b2_f, _, _) = refine_dir_level(&cb2, &ca2, w2, h2, &b3_f, bw3, bh3, 1);
-    let (b1_i, _, _) = refine_dir_level(&cb1, &ca1, w1, h1, &b2_f, bw2, bh2, 1);
-    let flow_b1 = subpixel_polish_l1(&cb1, &ca1, w1, h1, &b1_i, bw1, bh1);
+    let (b3_f, _, _) = coarse_dir_l3(&cb3, &ca3, &b3, &a3, w3, h3);
+    let (b2_f, _, _) = refine_dir_level(&cb2, &ca2, &b2, &a2, w2, h2, &b3_f, bw3, bh3, 1);
+    let (b1_i, _, _) = refine_dir_level(&cb1, &ca1, &b1, &a1, w1, h1, &b2_f, bw2, bh2, 1);
 
-    // Midpoint flow aligned at t=0.5 on L1
-    let flow_m1 = solve_midpoint_l1(&ca1, &cb1, w1, h1, &f1_i, &b1_i, bw1, bh1);
+    let flow_m1 = solve_midpoint_l1(&ca1, &cb1, &a1, &b1, w1, h1, &f1_i, &b1_i, bw1, bh1);
+    let flow_f1 = f1_i.into_iter().map(|(x, y)| (x as f32, y as f32)).collect();
+    let flow_b1 = b1_i.into_iter().map(|(x, y)| (x as f32, y as f32)).collect();
 
     MotionField {
         flow_m1,
@@ -806,7 +803,7 @@ fn sample_bilinear_uv(uv: &[u8], cw: usize, ch: usize, sx: f32, sy: f32) -> (f32
 }
 
 #[inline]
-fn sample_flow_l0(flow: &[(f32, f32)], bw1: usize, bh1: usize, px: f32, py: f32) -> (f32, f32) {
+pub(crate) fn sample_flow_l0(flow: &[(f32, f32)], bw1: usize, bh1: usize, px: f32, py: f32) -> (f32, f32) {
     let gx = ((px + 0.5) * 0.125 - 0.5).clamp(0.0, (bw1 - 1) as f32);
     let gy = ((py + 0.5) * 0.125 - 0.5).clamp(0.0, (bh1 - 1) as f32);
     let x0 = gx.floor() as usize;
@@ -823,14 +820,12 @@ fn sample_flow_l0(flow: &[(f32, f32)], bw1: usize, bh1: usize, px: f32, py: f32)
         + (v01.0 * (1.0 - fx) + v11.0 * fx) * fy;
     let ty = (v00.1 * (1.0 - fx) + v10.1 * fx) * (1.0 - fy)
         + (v01.1 * (1.0 - fx) + v11.1 * fx) * fy;
-    (tx * 2.0, ty * 2.0) // L1 px -> L0 px
+    (tx * 2.0, ty * 2.0)
 }
 
-/// Joint-bilateral upsample of 1/2-res bidirectional flow to full-res `(px, py)` guided by Luma edges,
-/// plus forward-backward occlusion mask and 4x4 static HUD lock.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_flow_and_weight(
+pub(crate) fn eval_flow_and_weight(
     ay: &[u8],
     by: &[u8],
     w: usize,
@@ -839,11 +834,26 @@ fn eval_flow_and_weight(
     px: f32,
     py: f32,
     t: f32,
-) -> ((f32, f32), f32, bool) {
+) -> ((f32, f32), f32, bool, bool) {
+    let (v, wt_b, _fb, is_hud, occluded) = eval_flow_full(ay, by, w, h, mf, px, py, t);
+    (v, wt_b, is_hud, occluded)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_flow_full(
+    ay: &[u8],
+    by: &[u8],
+    w: usize,
+    h: usize,
+    mf: &MotionField,
+    px: f32,
+    py: f32,
+    t: f32,
+) -> ((f32, f32), f32, f32, bool, bool) {
     let xi = (px.round() as i32).clamp(0, w as i32 - 1);
     let yi = (py.round() as i32).clamp(0, h as i32 - 1);
 
-    // 4x4 neighborhood Static-Region / HUD Lock (only lock textured/edge static regions so moving objects over flat backgrounds are never erased)
     let mut max_static_diff = 0u8;
     let mut min_y = 255u8;
     let mut max_y = 0u8;
@@ -869,7 +879,7 @@ fn eval_flow_and_weight(
         }
     }
     if max_static_diff < 4 && max_y.saturating_sub(min_y) > 4 {
-        return ((0.0, 0.0), t, true);
+        return ((0.0, 0.0), t, 0.0, true, false);
     }
 
     let gx = ((px + 0.5) * 0.125 - 0.5).clamp(0.0, (mf.bw1 - 1) as f32);
@@ -888,28 +898,48 @@ fn eval_flow_and_weight(
         (by1 * mf.bw1 + bx1, fx * fy),
     ];
 
-    let mut vx_acc = 0.0f32;
-    let mut vy_acc = 0.0f32;
-    let mut w_sum = 0.0f32;
-    for &(idx, wsp) in &idxs {
+    let omt = 1.0 - t;
+    let mut cands = [((0.0f32, 0.0f32), 0.0f32); 4];
+    let mut best_w = -1.0f32;
+    let mut best_v = (0.0f32, 0.0f32);
+    for (k, &(idx, wsp)) in idxs.iter().enumerate() {
         let vm = mf.flow_m1[idx];
         let vx = vm.0 * 2.0;
         let vy = vm.1 * 2.0;
-        let ya = sample_bilinear_u8(ay, w, h, px - t * vx, py - t * vy);
-        let yb = sample_bilinear_u8(by, w, h, px + (1.0 - t) * vx, py + (1.0 - t) * vy);
-        let diff = ya - yb;
-        let wt = wsp * (25.0 / (25.0 + diff * diff));
-        vx_acc += wt * vx;
-        vy_acc += wt * vy;
-        w_sum += wt;
+        let p0x = px - t * vx;
+        let p0y = py - t * vy;
+        let p1x = px + omt * vx;
+        let p1y = py + omt * vy;
+        let d0 = sample_bilinear_u8(ay, w, h, p0x, p0y) - sample_bilinear_u8(by, w, h, p1x, p1y);
+        let d1 = sample_bilinear_u8(ay, w, h, p0x - 1.25, p0y + 1.25)
+            - sample_bilinear_u8(by, w, h, p1x - 1.25, p1y + 1.25);
+        let d2 = sample_bilinear_u8(ay, w, h, p0x + 1.25, p0y - 1.25)
+            - sample_bilinear_u8(by, w, h, p1x + 1.25, p1y - 1.25);
+        let err2 = (d0 * d0 + d1 * d1 + d2 * d2) * (1.0 / 3.0);
+        let wt = wsp * (130.0 / (130.0 + err2));
+        cands[k] = ((vx, vy), wt);
+        if wt > best_w {
+            best_w = wt;
+            best_v = (vx, vy);
+        }
+    }
+
+    let mut vx_acc = 0.0f32;
+    let mut vy_acc = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for &(cv, wt) in &cands {
+        if (cv.0 - best_v.0).abs() + (cv.1 - best_v.1).abs() <= 2.5 {
+            vx_acc += wt * cv.0;
+            vy_acc += wt * cv.1;
+            w_sum += wt;
+        }
     }
     let v = if w_sum > 1e-6 {
         (vx_acc / w_sum, vy_acc / w_sum)
     } else {
-        (0.0, 0.0)
+        best_v
     };
 
-    // Thin 1-2px static HUD glyph guard: require actual spatial edge at (xi, yi) so moving objects over flat backgrounds are never erased
     if v.0.abs() + v.1.abs() > 0.25 {
         let a0 = ay[yi as usize * w + xi as usize] as f32;
         let b0 = by[yi as usize * w + xi as usize] as f32;
@@ -934,13 +964,12 @@ fn eval_flow_and_weight(
                     + ay[ym * w + xi as usize].abs_diff(by[ym * w + xi as usize]) as u32
                     + ay[yp * w + xi as usize].abs_diff(by[yp * w + xi as usize]) as u32;
                 if nbr <= 10 {
-                    return ((0.0, 0.0), t, true);
+                    return ((0.0, 0.0), t, 0.0, true, false);
                 }
             }
         }
     }
 
-    // Bidirectional forward-backward occlusion consistency check
     let p0x = px - t * v.0;
     let p0y = py - t * v.1;
     let p1x = px + (1.0 - t) * v.0;
@@ -948,60 +977,76 @@ fn eval_flow_and_weight(
 
     let f_at_0 = sample_flow_l0(&mf.flow_f1, mf.bw1, mf.bh1, p0x, p0y);
     let b_at_f = sample_flow_l0(&mf.flow_b1, mf.bw1, mf.bh1, p0x + f_at_0.0, p0y + f_at_0.1);
-    let err_0 = (f_at_0.0 + b_at_f.0).hypot(f_at_0.1 + b_at_f.1);
+    let perr_0 = (sample_bilinear_u8(ay, w, h, p0x, p0y)
+        - sample_bilinear_u8(by, w, h, p0x + f_at_0.0, p0y + f_at_0.1))
+    .abs();
+    let perr_th0 = if f_at_0.0.hypot(f_at_0.1) < 1.5 { 17.85 } else { 51.0 };
+    let err_0 = (f_at_0.0 + b_at_f.0).hypot(f_at_0.1 + b_at_f.1)
+        + ((perr_0 - perr_th0).max(0.0) / 255.0) * 32.0;
 
     let b_at_1 = sample_flow_l0(&mf.flow_b1, mf.bw1, mf.bh1, p1x, p1y);
     let f_at_b = sample_flow_l0(&mf.flow_f1, mf.bw1, mf.bh1, p1x + b_at_1.0, p1y + b_at_1.1);
-    let err_1 = (b_at_1.0 + f_at_b.0).hypot(b_at_1.1 + f_at_b.1);
+    let perr_1 = (sample_bilinear_u8(by, w, h, p1x, p1y)
+        - sample_bilinear_u8(ay, w, h, p1x + b_at_1.0, p1y + b_at_1.1))
+    .abs();
+    let perr_th1 = if b_at_1.0.hypot(b_at_1.1) < 1.5 { 17.85 } else { 51.0 };
+    let err_1 = (b_at_1.0 + f_at_b.0).hypot(b_at_1.1 + f_at_b.1)
+        + ((perr_1 - perr_th1).max(0.0) / 255.0) * 32.0;
 
-    let occ_thresh = 3.5 + 0.15 * v.0.hypot(v.1);
+    let v_len = v.0.hypot(v.1);
+    let occ_thresh = 3.5 + 0.15 * v_len;
+    let occluded = err_0 > occ_thresh || err_1 > occ_thresh;
+    let min_err = err_0.min(err_1);
+    let max_err = err_0.max(err_1);
+    let fb_lo = (occ_thresh * 0.80).max(2.8);
+    let fb_span = (occ_thresh * 0.45).max(1.5);
+    let mut fb = ((min_err - fb_lo) / fb_span).clamp(0.0, 1.0);
+    if v_len > 2.5 && max_err > occ_thresh {
+        let fb_fg = ((max_err - occ_thresh) / (occ_thresh * 0.5).max(2.0)).clamp(0.0, 1.0);
+        fb = fb.max(fb_fg);
+    }
+    let rel = 1.0 - fb;
     let wt_b = if err_0 > occ_thresh && err_1 <= occ_thresh {
-        0.0 // Occluded in Frame 1 -> sample exclusively from Frame 0
+        let alpha = ((err_0 - occ_thresh) * 0.35).clamp(0.0, 1.0) * rel;
+        t * (1.0 - alpha)
     } else if err_1 > occ_thresh && err_0 <= occ_thresh {
-        1.0 // Occluded in Frame 0 -> sample exclusively from Frame 1
-    } else if err_0 > occ_thresh && err_1 > occ_thresh {
-        if err_0 > err_1 + 1.5 {
-            0.0
-        } else if err_1 > err_0 + 1.5 {
-            1.0
-        } else {
-            t
-        }
+        let alpha = ((err_1 - occ_thresh) * 0.35).clamp(0.0, 1.0) * rel;
+        t + (1.0 - t) * alpha
     } else {
         t
     };
 
-    (v, wt_b, false)
+    (v, wt_b, fb, false, occluded)
 }
 
-#[inline]
-fn cas_sharpen(c: f32, n: f32, s: f32, w: f32, e: f32, strength: f32) -> f32 {
-    let min_g = c.min(n.min(s.min(w.min(e))));
-    let max_g = c.max(n.max(s.max(w.max(e))));
-    let amp = (min_g.min(255.0 - max_g) / max_g.max(1.0)).clamp(0.0, 1.0);
-    let wt = -amp.sqrt() * strength;
-    ((c + wt * (n + s + w + e)) / (1.0 + 4.0 * wt)).clamp(0.0, 255.0)
-}
-
-/// Interpolate (and optionally spatially upscale + CAS sharpen) directly into a pre-allocated NV12 `Frame`.
-pub fn interpolate_at_into(a: &Frame, b: &Frame, mf: &MotionField, t: f32, out: &mut Frame) {
+/// CPU fallback synthesis matching v2.5 modes (`none`, `sgsr`, `fsr1`, `tsr`).
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_frame_into(
+    a: &Frame,
+    b: &Frame,
+    mf: Option<&MotionField>,
+    t: f32,
+    dt_hist: f32,
+    is_pass_b: bool,
+    mode: UpscaleMode,
+    sharpness: f32,
+    mut tsr_hist: Option<&mut CpuTsrHistory>,
+    out: &mut Frame,
+) {
     let (sw, sh) = (a.w, a.h);
     let (ow, oh) = (out.w, out.h);
     let needed = nv12_size(ow, oh);
     if out.data.len() != needed {
         out.data.resize(needed, 0);
     }
-    let upscale = ow > sw || oh > sh;
-    let scale_x = sw as f32 / ow as f32;
-    let scale_y = sh as f32 / oh as f32;
 
-    if mf.is_scene_cut {
-        let src = if t <= 0.5 { a } else { b };
-        if ow == sw && oh == sh {
-            out.data.copy_from_slice(&src.data);
-        } else {
-            upscale_into(src, out);
+    if !is_pass_b && mf.is_some_and(|m| m.is_scene_cut) {
+        let use_b = t > 0.5;
+        let src = if use_b { b } else { a };
+        if let Some(h) = tsr_hist.as_deref_mut() {
+            h.valid = false;
         }
+        synthesize_frame_into(src, src, None, 0.0, 0.0, true, mode, sharpness, tsr_hist, out);
         return;
     }
 
@@ -1013,128 +1058,136 @@ pub fn interpolate_at_into(a: &Frame, b: &Frame, mf: &MotionField, t: f32, out: 
     let sch = sh / 2;
     let ocw = ow / 2;
     let och = oh / 2;
+    let scale_x = sw as f32 / ow as f32;
+    let scale_y = sh as f32 / oh as f32;
+    let use_spatial = mode != UpscaleMode::None || ow != sw || oh != sh;
+    let use_ring_sharpen = mode == UpscaleMode::Sgsr || mode == UpscaleMode::Tsr;
 
-    let (out_y, out_uv) = out.data.split_at_mut(ow * oh);
+    let mut curr_y = vec![0.0f32; ow * oh];
+    let mut curr_uv = vec![(128.0f32, 128.0f32); ocw * och];
 
-    // Luma pass
-    out_y.par_chunks_mut(ow).enumerate().for_each(|(oy, row)| {
+    // Pass 1: spatial + flow-warped synthesis
+    curr_y.par_chunks_mut(ow).enumerate().for_each(|(oy, row)| {
         let py = (oy as f32 + 0.5) * scale_y - 0.5;
         for (ox, dst) in row.iter_mut().enumerate() {
             let px = (ox as f32 + 0.5) * scale_x - 0.5;
-            let (v, wt_b, is_hud) = eval_flow_and_weight(ay, by, sw, sh, mf, px, py, t);
-            let sample_at = |sx: f32, sy: f32| -> f32 {
-                if is_hud {
-                    let ya = sample_bilinear_u8(ay, sw, sh, sx, sy);
-                    let yb = sample_bilinear_u8(by, sw, sh, sx, sy);
-                    ya * (1.0 - t) + yb * t
+            if is_pass_b {
+                let src_y = if t > 0.5 { by } else { ay };
+                let sampler = |sx: f32, sy: f32| sample_bilinear_u8(src_y, sw, sh, sx, sy);
+                *dst = if use_spatial {
+                    upscale::sample_edge_12tap(&sampler, px, py, sharpness, use_ring_sharpen)
                 } else {
-                    let ya = sample_bilinear_u8(ay, sw, sh, sx - t * v.0, sy - t * v.1);
-                    let yb =
-                        sample_bilinear_u8(by, sw, sh, sx + (1.0 - t) * v.0, sy + (1.0 - t) * v.1);
-                    ya * (1.0 - wt_b) + yb * wt_b
-                }
-            };
-            let val = if upscale {
-                let c = sample_at(px, py);
-                let n = sample_at(px, py - scale_y);
-                let s = sample_at(px, py + scale_y);
-                let w_s = sample_at(px - scale_x, py);
-                let e_s = sample_at(px + scale_x, py);
-                cas_sharpen(c, n, s, w_s, e_s, 0.14)
+                    sampler(px, py)
+                };
             } else {
-                sample_at(px, py)
-            };
-            *dst = val.round().clamp(0.0, 255.0) as u8;
+                let mf_ref = mf.expect("motion field required for Pass A");
+                let (v, wt_b, fb, is_hud, _) = eval_flow_full(ay, by, sw, sh, mf_ref, px, py, t);
+                let sampler = |sx: f32, sy: f32| -> f32 {
+                    if is_hud {
+                        let ya = sample_bilinear_u8(ay, sw, sh, sx, sy);
+                        let yb = sample_bilinear_u8(by, sw, sh, sx, sy);
+                        ya * (1.0 - t) + yb * t
+                    } else {
+                        let ya = sample_bilinear_u8(ay, sw, sh, sx - t * v.0, sy - t * v.1);
+                        let yb = sample_bilinear_u8(by, sw, sh, sx + (1.0 - t) * v.0, sy + (1.0 - t) * v.1);
+                        let mc = ya * (1.0 - wt_b) + yb * wt_b;
+                        let mut fb_eff = fb;
+                        let d_mc = (ya - yb).abs();
+                        if (wt_b - t).abs() < 0.20 && d_mc > 36.0 {
+                            fb_eff = fb_eff.max(((d_mc - 36.0) / 36.0).clamp(0.0, 1.0));
+                        }
+                        if fb_eff <= 0.001 {
+                            mc
+                        } else {
+                            let coloc = sample_bilinear_u8(ay, sw, sh, sx, sy) * (1.0 - t)
+                                + sample_bilinear_u8(by, sw, sh, sx, sy) * t;
+                            mc * (1.0 - fb_eff) + coloc * fb_eff
+                        }
+                    }
+                };
+                *dst = if use_spatial {
+                    upscale::sample_edge_12tap(&sampler, px, py, sharpness, use_ring_sharpen)
+                } else {
+                    sampler(px, py)
+                };
+            }
         }
     });
 
-    // Interleaved UV chroma pass
-    out_uv
-        .par_chunks_mut(ocw * 2)
-        .enumerate()
-        .take(och)
-        .for_each(|(cy, row)| {
-            let py = (cy as f32 * 2.0 + 1.0) * scale_y - 0.5;
-            let sy = (cy as f32 + 0.5) * (sch as f32 / och as f32) - 0.5;
-            for cx in 0..ocw {
-                let px = (cx as f32 * 2.0 + 1.0) * scale_x - 0.5;
-                let sx = (cx as f32 + 0.5) * (scw as f32 / ocw as f32) - 0.5;
-                let (v, wt_b, is_hud) = eval_flow_and_weight(ay, by, sw, sh, mf, px, py, t);
-                let (u, vv) = if is_hud {
+    curr_uv.par_chunks_mut(ocw).enumerate().for_each(|(cy, row)| {
+        let py = (cy as f32 * 2.0 + 1.0) * scale_y - 0.5;
+        let sy = (cy as f32 + 0.5) * (sch as f32 / och as f32) - 0.5;
+        for (cx, dst) in row.iter_mut().enumerate() {
+            let px = (cx as f32 * 2.0 + 1.0) * scale_x - 0.5;
+            let sx = (cx as f32 + 0.5) * (scw as f32 / ocw as f32) - 0.5;
+            if is_pass_b {
+                let src_uv = if t > 0.5 { buv } else { auv };
+                *dst = sample_bilinear_uv(src_uv, scw, sch, sx, sy);
+            } else {
+                let mf_ref = mf.expect("motion field required for Pass A");
+                let (v, wt_b, fb, is_hud, _) = eval_flow_full(ay, by, sw, sh, mf_ref, px, py, t);
+                *dst = if is_hud {
                     let (ua, va) = sample_bilinear_uv(auv, scw, sch, sx, sy);
                     let (ub, vb) = sample_bilinear_uv(buv, scw, sch, sx, sy);
                     (ua * (1.0 - t) + ub * t, va * (1.0 - t) + vb * t)
                 } else {
-                    let (ua, va) = sample_bilinear_uv(
-                        auv,
-                        scw,
-                        sch,
-                        sx - t * v.0 * 0.5,
-                        sy - t * v.1 * 0.5,
-                    );
-                    let (ub, vb) = sample_bilinear_uv(
-                        buv,
-                        scw,
-                        sch,
-                        sx + (1.0 - t) * v.0 * 0.5,
-                        sy + (1.0 - t) * v.1 * 0.5,
-                    );
-                    (ua * (1.0 - wt_b) + ub * wt_b, va * (1.0 - wt_b) + vb * wt_b)
+                    let (ua, va) = sample_bilinear_uv(auv, scw, sch, sx - t * v.0 * 0.5, sy - t * v.1 * 0.5);
+                    let (ub, vb) = sample_bilinear_uv(buv, scw, sch, sx + (1.0 - t) * v.0 * 0.5, sy + (1.0 - t) * v.1 * 0.5);
+                    let mc = (ua * (1.0 - wt_b) + ub * wt_b, va * (1.0 - wt_b) + vb * wt_b);
+                    let mut fb_eff = fb;
+                    let d_uv = (ua - ub).hypot(va - vb);
+                    if (wt_b - t).abs() < 0.20 && d_uv > 15.0 {
+                        fb_eff = fb_eff.max(((d_uv - 15.0) / 15.0).clamp(0.0, 1.0));
+                    }
+                    if fb_eff <= 0.001 {
+                        mc
+                    } else {
+                        let (cu0, cv0) = sample_bilinear_uv(auv, scw, sch, sx, sy);
+                        let (cu1, cv1) = sample_bilinear_uv(buv, scw, sch, sx, sy);
+                        let coloc = (cu0 * (1.0 - t) + cu1 * t, cv0 * (1.0 - t) + cv1 * t);
+                        (
+                            mc.0 * (1.0 - fb_eff) + coloc.0 * fb_eff,
+                            mc.1 * (1.0 - fb_eff) + coloc.1 * fb_eff,
+                        )
+                    }
                 };
-                row[cx * 2] = u.round().clamp(0.0, 255.0) as u8;
-                row[cx * 2 + 1] = vv.round().clamp(0.0, 255.0) as u8;
             }
-        });
-}
-
-/// Spatial edge-aware upscale + CAS sharpening of a single NV12 frame into `out`.
-pub fn upscale_into(src: &Frame, out: &mut Frame) {
-    let (sw, sh) = (src.w, src.h);
-    let (ow, oh) = (out.w, out.h);
-    let needed = nv12_size(ow, oh);
-    if out.data.len() != needed {
-        out.data.resize(needed, 0);
-    }
-    if ow == sw && oh == sh {
-        out.data.copy_from_slice(&src.data);
-        return;
-    }
-    let scale_x = sw as f32 / ow as f32;
-    let scale_y = sh as f32 / oh as f32;
-    let sy_plane = src.y();
-    let suv = src.uv();
-    let scw = sw / 2;
-    let sch = sh / 2;
-    let ocw = ow / 2;
-    let och = oh / 2;
-    let (out_y, out_uv) = out.data.split_at_mut(ow * oh);
-
-    out_y.par_chunks_mut(ow).enumerate().for_each(|(oy, row)| {
-        let py = (oy as f32 + 0.5) * scale_y - 0.5;
-        for (ox, dst) in row.iter_mut().enumerate() {
-            let px = (ox as f32 + 0.5) * scale_x - 0.5;
-            let c = sample_bilinear_u8(sy_plane, sw, sh, px, py);
-            let n = sample_bilinear_u8(sy_plane, sw, sh, px, py - scale_y);
-            let s = sample_bilinear_u8(sy_plane, sw, sh, px, py + scale_y);
-            let w_s = sample_bilinear_u8(sy_plane, sw, sh, px - scale_x, py);
-            let e_s = sample_bilinear_u8(sy_plane, sw, sh, px + scale_x, py);
-            *dst = cas_sharpen(c, n, s, w_s, e_s, 0.14).round().clamp(0.0, 255.0) as u8;
         }
     });
 
-    out_uv
-        .par_chunks_mut(ocw * 2)
-        .enumerate()
-        .take(och)
-        .for_each(|(cy, row)| {
-            let sy = (cy as f32 + 0.5) * (sch as f32 / och as f32) - 0.5;
-            for cx in 0..ocw {
-                let sx = (cx as f32 + 0.5) * (scw as f32 / ocw as f32) - 0.5;
-                let (u, vv) = sample_bilinear_uv(suv, scw, sch, sx, sy);
-                row[cx * 2] = u.round().clamp(0.0, 255.0) as u8;
-                row[cx * 2 + 1] = vv.round().clamp(0.0, 255.0) as u8;
-            }
-        });
+    // Optional TSR temporal accumulation with 3x3 YCoCg clamping
+    if mode == UpscaleMode::Tsr {
+        if let Some(hist) = tsr_hist {
+            upscale::apply_tsr_temporal(
+                a,
+                b,
+                mf,
+                t,
+                dt_hist,
+                is_pass_b,
+                ow,
+                oh,
+                &mut curr_y,
+                &mut curr_uv,
+                hist,
+            );
+        }
+    }
+
+    let (out_y, out_uv) = out.data.split_at_mut(ow * oh);
+    upscale::write_luma_plane(
+        &curr_y,
+        ow,
+        oh,
+        mode == UpscaleMode::Fsr1,
+        sharpness,
+        out_y,
+    );
+
+    for (i, &(u, v)) in curr_uv.iter().enumerate() {
+        out_uv[i * 2] = u.round().clamp(0.0, 255.0) as u8;
+        out_uv[i * 2 + 1] = v.round().clamp(0.0, 255.0) as u8;
+    }
 }
 
 #[cfg(test)]
@@ -1204,7 +1257,6 @@ mod tests {
         let b_cut = vec![200u8; 240 * 135];
         assert!(detect_scene_cut_l3(&a, &b_cut));
 
-        // Same histogram shifted spatially -> not a cut
         let mut p0 = vec![0u8; 240 * 135];
         let mut p1 = vec![0u8; 240 * 135];
         for y in 0..135 {
@@ -1215,7 +1267,6 @@ mod tests {
         }
         assert!(!detect_scene_cut_l3(&p0, &p1));
 
-        // Same-histogram cut (e.g. inverted halves) with high MAD > 40
         let mut h0 = vec![20u8; 240 * 135];
         let mut h1 = vec![220u8; 240 * 135];
         for i in 0..h0.len() / 2 {

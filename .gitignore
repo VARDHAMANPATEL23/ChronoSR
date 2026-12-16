@@ -1,4 +1,5 @@
 # Build & tool caches
+target/
 vidboost/target/
 .build/
 .venv*/
@@ -28,6 +29,10 @@ temp/*
 *.png
 *.jpg
 *.jpeg
+!assets/
+!assets/brand/
+!assets/brand/*.jpg
+!assets/brand/*.png
 *.zip
 *.tar.gz
 
