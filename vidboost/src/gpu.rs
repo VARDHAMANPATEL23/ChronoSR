@@ -1559,32 +1559,35 @@ fn tile_fill_y(
                     d_lo = select(flt(0.10), flt(0.16), abs(wt_b - t) >= flt(0.20));
                     d_sp = select(flt(0.10), flt(0.14), abs(wt_b - t) >= flt(0.20));
                 } else {
-                    var flows = array<vec4f, 5>(f_nn, f00, f10, f01, f11);
-                    var bases = array<flt, 5>(sh_fb[nn_y * 8 + nn_x], b00, b10, b01, b11);
-                    var tested: array<vec2f, 5>;
-                    var count = 0u;
-                    var best_score = flt(10.0);
-                    for (var i = 0u; i < 5u; i++) {
-                        let fv = flows[i];
-                        if (fv.w < flt(0.0)) { continue; }
-                        var dup = false;
-                        for (var j = 0u; j < count; j++) {
-                            let delta = abs(fv.xy - tested[j]);
-                            if (delta.x + delta.y <= flt(0.25)) { dup = true; break; }
-                        }
-                        if (dup) { continue; }
-                        tested[count] = fv.xy;
-                        count++;
-                        let a = sample_y0(f32(ix) - f32(t * fv.x), f32(iy) - f32(t * fv.y));
-                        let b = sample_y1(f32(ix) + f32(omt * fv.x), f32(iy) + f32(omt * fv.y));
-                        let dist_pen = select(flt(0.03), flt(0.0), i == 0u);
-                        let score = abs(a - b) + bases[i] * flt(0.15) + dist_pen;
-                        if (score < best_score) {
-                            best_score = score;
-                            ya = a;
-                            yb = b;
-                            wt_b = fv.z;
-                            fb_eff = bases[i];
+                    // Register-light boundary selector (avoids VGPR spills in warp_a/warp_b):
+                    // compare nearest flow against the single most reliable (lowest sh_fb) valid neighbor.
+                    let b_nn = sh_fb[nn_y * 8 + nn_x];
+                    var alt = f_nn;
+                    var b_alt = b_nn;
+                    var found_alt = false;
+                    if (f00.w >= flt(0.0) && (!found_alt || b00 < b_alt)) { alt = f00; b_alt = b00; found_alt = true; }
+                    if (f10.w >= flt(0.0) && (!found_alt || b10 < b_alt)) { alt = f10; b_alt = b10; found_alt = true; }
+                    if (f01.w >= flt(0.0) && (!found_alt || b01 < b_alt)) { alt = f01; b_alt = b01; found_alt = true; }
+                    if (f11.w >= flt(0.0) && (!found_alt || b11 < b_alt)) { alt = f11; b_alt = b11; found_alt = true; }
+
+                    let px_f = f32(ix);
+                    let py_f = f32(iy);
+                    ya = sample_y0(px_f - f32(t * f_nn.x), py_f - f32(t * f_nn.y));
+                    yb = sample_y1(px_f + f32(omt * f_nn.x), py_f + f32(omt * f_nn.y));
+                    wt_b = f_nn.z;
+                    fb_eff = b_nn;
+                    let best_score = abs(ya - yb) + b_nn * flt(0.15);
+
+                    let d_alt = abs(alt.x - f_nn.x) + abs(alt.y - f_nn.y);
+                    if (found_alt && d_alt > flt(0.25)) {
+                        let a2 = sample_y0(px_f - f32(t * alt.x), py_f - f32(t * alt.y));
+                        let b2 = sample_y1(px_f + f32(omt * alt.x), py_f + f32(omt * alt.y));
+                        let score2 = abs(a2 - b2) + b_alt * flt(0.15) + flt(0.03);
+                        if (score2 < best_score) {
+                            ya = a2;
+                            yb = b2;
+                            wt_b = alt.z;
+                            fb_eff = b_alt;
                         }
                     }
                 }
