@@ -1,0 +1,180 @@
+=== VIDBOOST --PROBE ===
+ChronoSR / vidboost v3.0 Hardware Probe
+  OS / Arch       : linux / x86_64
+  GPU Adapter     : Intel(R) UHD Graphics 620 (WHL GT2)
+  Compute API     : Vulkan (IntegratedGpu)
+  Device Tier     : Integrated Shared-TDP GPU
+  Compute Limits  : f16=true, timestamps=true, maxTex2D=16384, maxWgShmem=49152 B
+  FFmpeg          : ffmpeg version 8.0.1-3ubuntu2+esm5 Copyright (c) 2000-2025 the FFmpeg developers
+  HW Encoders     : vaapi=true, nvenc=true, videotoolbox=false
+  Recommended     : --backend vulkan --upscale sgsr --encoder vaapi --workers 1
+  Rationale       : Shared-TDP iGPU: SGSR v1 single-pass spatial + CPU decode preserves 60fps EU budget.
+
+=== GIT LOG ===
+e53aed2 Use Vercel for web PWA hosting, add cache headers, remove failing GitHub Pages workflow
+c1868f5 Add installable PWA support (Android/iOS/Desktop) and GitHub Pages workflow
+b26b581 Add root README with installation, CLI/GUI, and WebGPU Studio instructions
+710507c v3.0: add hardware device profiling, auto-tune presets, and WebGPU + WebCodecs browser studio
+256446c vidboost v2.9: SGSR/FSR1/TSR upscaling, anti-tearing flow, native GUI, brand kit & responsive web probe
+a72382c vidboost v2.0: NV12 async pipeline, VA-API offload, packed Census GPU flow & live capture
+7df2d19 Initial commit: ChronoSR vidboost and RIFE interpolation pipeline
+
+=== GIT STATUS ===
+## main...origin/main
+ M vidboost/src/gpu.rs
+?? handoff/
+
+=== GIT DIFF (UNCOMMITTED vidboost/src/gpu.rs) ===
+diff --git a/vidboost/src/gpu.rs b/vidboost/src/gpu.rs
+index ee66714..15c6a6b 100644
+--- a/vidboost/src/gpu.rs
++++ b/vidboost/src/gpu.rs
+@@ -1237,13 +1237,13 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
+         let f_at_0 = sample_flow_f_l0(p0x, p0y);
+         let b_at_f = sample_flow_b_l0(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y));
+         let perr_0 = abs(f32(sample_y0(p0x, p0y)) - f32(sample_y1(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y))));
+-        let perr_th0 = select(0.20, 0.07, length(vec2<f32>(f_at_0)) < 1.5);
++        let perr_th0 = select(0.12, 0.06, length(vec2<f32>(f_at_0)) < 1.5);
+         let err_0 = length(vec2<f32>(f_at_0 + b_at_f)) + max(perr_0 - perr_th0, 0.0) * 32.0;
+ 
+         let b_at_1 = sample_flow_b_l0(p1x, p1y);
+         let f_at_b = sample_flow_f_l0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y));
+         let perr_1 = abs(f32(sample_y1(p1x, p1y)) - f32(sample_y0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y))));
+-        let perr_th1 = select(0.20, 0.07, length(vec2<f32>(b_at_1)) < 1.5);
++        let perr_th1 = select(0.12, 0.06, length(vec2<f32>(b_at_1)) < 1.5);
+         let err_1 = length(vec2<f32>(b_at_1 + f_at_b)) + max(perr_1 - perr_th1, 0.0) * 32.0;
+ 
+         let v_len = length(vec2<f32>(v));
+@@ -1298,8 +1298,10 @@ fn fetch_mc_y(ev: FlowEval, sx: f32, sy: f32) -> flt {
+     let mc = ya * (flt(1.0) - ev.wt_b) + yb * ev.wt_b;
+     var fb_eff = ev.fb;
+     let d_mc = abs(ya - yb);
+-    if (abs(ev.wt_b - t) < flt(0.20) && d_mc > flt(0.14)) {
+-        fb_eff = max(fb_eff, clamp((d_mc - flt(0.14)) / flt(0.14), flt(0.0), flt(1.0)));
++    let d_lo = select(flt(0.10), flt(0.16), abs(ev.wt_b - t) >= flt(0.20));
++    let d_sp = select(flt(0.10), flt(0.14), abs(ev.wt_b - t) >= flt(0.20));
++    if (d_mc > d_lo) {
++        fb_eff = max(fb_eff, clamp((d_mc - d_lo) / d_sp, flt(0.0), flt(1.0)));
+     }
+     if (fb_eff <= flt(0.001)) {
+         return mc;
+@@ -1332,8 +1334,10 @@ fn fetch_mc_uv(ev: FlowEval, sx: f32, sy: f32) -> vec2f {
+     let mc = ua * (flt(1.0) - ev.wt_b) + ub * ev.wt_b;
+     var fb_eff = ev.fb;
+     let d_uv = flt(length(vec2<f32>(ua - ub)));
+-    if (abs(ev.wt_b - t) < flt(0.20) && d_uv > flt(0.06)) {
+-        fb_eff = max(fb_eff, clamp((d_uv - flt(0.06)) / flt(0.06), flt(0.0), flt(1.0)));
++    let du_lo = select(flt(0.05), flt(0.09), abs(ev.wt_b - t) >= flt(0.20));
++    let du_sp = select(flt(0.05), flt(0.08), abs(ev.wt_b - t) >= flt(0.20));
++    if (d_uv > du_lo) {
++        fb_eff = max(fb_eff, clamp((d_uv - du_lo) / du_sp, flt(0.0), flt(1.0)));
+     }
+     if (fb_eff <= flt(0.001)) {
+         return mc;
+@@ -1489,8 +1493,10 @@ fn tile_fill_y(
+                 let mc = ya * (flt(1.0) - fv.z) + yb * fv.z;
+                 var fb_eff = sh_fb[fidx];
+                 let d_mc = abs(ya - yb);
+-                if (abs(fv.z - t) < flt(0.20) && d_mc > flt(0.14)) {
+-                    fb_eff = max(fb_eff, clamp((d_mc - flt(0.14)) / flt(0.14), flt(0.0), flt(1.0)));
++                let d_lo = select(flt(0.10), flt(0.16), abs(fv.z - t) >= flt(0.20));
++                let d_sp = select(flt(0.10), flt(0.14), abs(fv.z - t) >= flt(0.20));
++                if (d_mc > d_lo) {
++                    fb_eff = max(fb_eff, clamp((d_mc - d_lo) / d_sp, flt(0.0), flt(1.0)));
+                 }
+                 if (fb_eff <= flt(0.001)) {
+                     sh_tile[k] = mc;
+
+=== SAMPLE FFPROBE ===
+--- handoff/samples/processed_1080p60_sgsr.mp4 ---
+codec_name=h264
+codec_type=video
+width=1920
+height=1080
+pix_fmt=yuvj420p
+r_frame_rate=60/1
+avg_frame_rate=60/1
+nb_read_packets=600
+codec_name=aac
+codec_type=audio
+sample_rate=48000
+channels=2
+r_frame_rate=0/0
+avg_frame_rate=0/0
+nb_read_packets=515
+duration=10.000000
+size=56419685
+bit_rate=45135748
+--- handoff/samples/processed_1440p60_sgsr.mp4 ---
+codec_name=h264
+codec_type=video
+width=2560
+height=1440
+pix_fmt=yuvj420p
+r_frame_rate=60/1
+avg_frame_rate=60/1
+nb_read_packets=360
+codec_name=aac
+codec_type=audio
+sample_rate=48000
+channels=2
+r_frame_rate=0/0
+avg_frame_rate=0/0
+nb_read_packets=328
+duration=6.000000
+size=53917972
+bit_rate=71890629
+--- handoff/samples/ps5_1080p30_sample.mp4 ---
+codec_name=h264
+codec_type=video
+width=1920
+height=1080
+pix_fmt=yuvj420p
+r_frame_rate=30/1
+avg_frame_rate=899/30
+nb_read_packets=899
+codec_name=aac
+codec_type=audio
+sample_rate=48000
+channels=2
+r_frame_rate=0/0
+avg_frame_rate=0/0
+nb_read_packets=1408
+duration=30.000000
+size=139851128
+bit_rate=37293634
+--- handoff/samples/live_1080p30_to_60_sgsr.mkv ---
+codec_name=h264
+codec_type=video
+width=1920
+height=1080
+pix_fmt=yuv420p
+r_frame_rate=60/1
+avg_frame_rate=60/1
+nb_read_packets=299
+codec_name=aac
+codec_type=audio
+sample_rate=48000
+channels=2
+r_frame_rate=0/0
+avg_frame_rate=0/0
+nb_read_packets=660
+duration=14.064000
+size=36291025
+bit_rate=20643358
+
+=== PROCESSING LOGS ===
+[0:00:00] Vulkan GPU: Intel(R) UHD Graphics 620 (WHL GT2) (f16=true, timestamps=true)
+[0:00:00] input handoff/samples/ps5_1080p30_sample.mp4  1920x1080 @ 30fps (0:00:10)  ->  1920x1080 @ 60fps (upscale=sgsr, sharpness=0.20)
+[0:00:00] backend Vulkan, encode h264_vaapi(qp=20,bf=0,nv12), decode cpu(nv12), 1 chunks of 60 s, 1 workers, 8 cpu threads
+[0:00:10] chunk    1/1 done in 10.19s (34.0 ms/frame, worker 0, 0.98x realtime) | 100.0% | ETA 0:00:00
+[chunk    1] GPU pass avg (ms): prep=0.97, flow_fwd=4.47, flow_bwd+mid=7.17, warp_a=7.09, warp_b=3.45, rcas=0.00 | max_pass=15.42 ms
+[0:00:10] joining 1 chunks + audio -> handoff/samples/processed_1080p60_sgsr.mp4
+[0:00:10] DONE -> handoff/samples/processed_1080p60_sgsr.mp4
+[0:00:00] Vulkan GPU: Intel(R) UHD Graphics 620 (WHL GT2) (f16=true, timestamps=true)
+[0:00:00] input handoff/samples/ps5_1080p30_sample.mp4  1920x1080 @ 30fps (0:00:06)  ->  2560x1440 @ 60fps (upscale=sgsr, sharpness=0.20)
+[0:00:00] backend Vulkan, encode h264_vaapi(qp=20,bf=0,nv12), decode cpu(nv12), 1 chunks of 60 s, 1 workers, 8 cpu threads
+[0:00:08] chunk    1/1 done in  8.41s (46.7 ms/frame, worker 0, 0.71x realtime) | 100.0% | ETA 0:00:00
+[chunk    1] GPU pass avg (ms): prep=0.94, flow_fwd=5.65, flow_bwd+mid=9.30, warp_a=11.55, warp_b=5.55, rcas=0.00 | max_pass=19.50 ms
+[0:00:08] joining 1 chunks + audio -> handoff/samples/processed_1440p60_sgsr.mp4
+[0:00:08] DONE -> handoff/samples/processed_1440p60_sgsr.mp4

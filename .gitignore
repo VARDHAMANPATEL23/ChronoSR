@@ -37,6 +37,10 @@ temp/*
 !web/assets/
 !web/assets/*.jpg
 !web/assets/*.png
+!demos/
+!demos/*.mp4
+!demos/*.jpg
+!demos/*.png
 *.zip
 *.tar.gz
 

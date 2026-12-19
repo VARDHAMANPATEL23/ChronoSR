@@ -1237,13 +1237,13 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
         let f_at_0 = sample_flow_f_l0(p0x, p0y);
         let b_at_f = sample_flow_b_l0(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y));
         let perr_0 = abs(f32(sample_y0(p0x, p0y)) - f32(sample_y1(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y))));
-        let perr_th0 = select(0.20, 0.07, length(vec2<f32>(f_at_0)) < 1.5);
+        let perr_th0 = select(0.12, 0.06, length(vec2<f32>(f_at_0)) < 1.5);
         let err_0 = length(vec2<f32>(f_at_0 + b_at_f)) + max(perr_0 - perr_th0, 0.0) * 32.0;
 
         let b_at_1 = sample_flow_b_l0(p1x, p1y);
         let f_at_b = sample_flow_f_l0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y));
         let perr_1 = abs(f32(sample_y1(p1x, p1y)) - f32(sample_y0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y))));
-        let perr_th1 = select(0.20, 0.07, length(vec2<f32>(b_at_1)) < 1.5);
+        let perr_th1 = select(0.12, 0.06, length(vec2<f32>(b_at_1)) < 1.5);
         let err_1 = length(vec2<f32>(b_at_1 + f_at_b)) + max(perr_1 - perr_th1, 0.0) * 32.0;
 
         let v_len = length(vec2<f32>(v));
@@ -1298,8 +1298,10 @@ fn fetch_mc_y(ev: FlowEval, sx: f32, sy: f32) -> flt {
     let mc = ya * (flt(1.0) - ev.wt_b) + yb * ev.wt_b;
     var fb_eff = ev.fb;
     let d_mc = abs(ya - yb);
-    if (abs(ev.wt_b - t) < flt(0.20) && d_mc > flt(0.14)) {
-        fb_eff = max(fb_eff, clamp((d_mc - flt(0.14)) / flt(0.14), flt(0.0), flt(1.0)));
+    let d_lo = select(flt(0.10), flt(0.16), abs(ev.wt_b - t) >= flt(0.20));
+    let d_sp = select(flt(0.10), flt(0.14), abs(ev.wt_b - t) >= flt(0.20));
+    if (d_mc > d_lo) {
+        fb_eff = max(fb_eff, clamp((d_mc - d_lo) / d_sp, flt(0.0), flt(1.0)));
     }
     if (fb_eff <= flt(0.001)) {
         return mc;
@@ -1332,8 +1334,10 @@ fn fetch_mc_uv(ev: FlowEval, sx: f32, sy: f32) -> vec2f {
     let mc = ua * (flt(1.0) - ev.wt_b) + ub * ev.wt_b;
     var fb_eff = ev.fb;
     let d_uv = flt(length(vec2<f32>(ua - ub)));
-    if (abs(ev.wt_b - t) < flt(0.20) && d_uv > flt(0.06)) {
-        fb_eff = max(fb_eff, clamp((d_uv - flt(0.06)) / flt(0.06), flt(0.0), flt(1.0)));
+    let du_lo = select(flt(0.05), flt(0.09), abs(ev.wt_b - t) >= flt(0.20));
+    let du_sp = select(flt(0.05), flt(0.08), abs(ev.wt_b - t) >= flt(0.20));
+    if (d_uv > du_lo) {
+        fb_eff = max(fb_eff, clamp((d_uv - du_lo) / du_sp, flt(0.0), flt(1.0)));
     }
     if (fb_eff <= flt(0.001)) {
         return mc;
@@ -1489,8 +1493,10 @@ fn tile_fill_y(
                 let mc = ya * (flt(1.0) - fv.z) + yb * fv.z;
                 var fb_eff = sh_fb[fidx];
                 let d_mc = abs(ya - yb);
-                if (abs(fv.z - t) < flt(0.20) && d_mc > flt(0.14)) {
-                    fb_eff = max(fb_eff, clamp((d_mc - flt(0.14)) / flt(0.14), flt(0.0), flt(1.0)));
+                let d_lo = select(flt(0.10), flt(0.16), abs(fv.z - t) >= flt(0.20));
+                let d_sp = select(flt(0.10), flt(0.14), abs(fv.z - t) >= flt(0.20));
+                if (d_mc > d_lo) {
+                    fb_eff = max(fb_eff, clamp((d_mc - d_lo) / d_sp, flt(0.0), flt(1.0)));
                 }
                 if (fb_eff <= flt(0.001)) {
                     sh_tile[k] = mc;

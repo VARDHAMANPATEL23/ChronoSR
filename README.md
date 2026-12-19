@@ -165,6 +165,18 @@ ENCODER=vaapi HWDECODE=0 WORKERS=1 OUTPUT=out_60fps.mp4 ./scripts/run_full.sh --
 
 ---
 
+## Gameplay Demos (`v3.0`)
+
+Captured from live **PS5 `1080p30`** gameplay on Intel UHD Graphics 620 (`Vulkan` + `h264_vaapi`, SGSR v1):
+
+![ChronoSR 1440p60 SGSR Preview](demos/preview_1440p60_sgsr.jpg)
+
+- **Side-by-Side Comparison (`30 fps` vs. ChronoSR `60 fps` SGSR):** [demos/gameplay_30fps_vs_60fps_sgsr.mp4](demos/gameplay_30fps_vs_60fps_sgsr.mp4)
+- **Upgraded `2560×1440` `60 fps` SGSR Output:** [demos/gameplay_upgraded_1440p60_sgsr.mp4](demos/gameplay_upgraded_1440p60_sgsr.mp4)
+- **Developer Handover & Known Issues:** [HANDOVER.md](HANDOVER.md)
+
+---
+
 ## Engine Architecture & Benchmarks
 
 1. **NV12 Async Ring Pipeline:** Decoupled Ingest → Worker → Encode/Mux threads connected via bounded `crossbeam-channel` rings and pooled NV12 buffers.
