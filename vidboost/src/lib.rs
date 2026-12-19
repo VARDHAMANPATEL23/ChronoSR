@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
 use upscale::UpscaleMode;
 
@@ -420,6 +420,33 @@ pub fn check_ffmpeg() -> Result<String, String> {
     Ok(first)
 }
 
+fn ffmpeg_supports_input_thread_queue_size_from_version(ver_line: &str) -> bool {
+    let Some(token) = ver_line
+        .split_once("version ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+    else {
+        return true;
+    };
+    if token.starts_with("N-") {
+        return false;
+    }
+    let version = token.strip_prefix(['n', 'v']).unwrap_or(token);
+    let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+    match version[..digits].parse::<u32>() {
+        Ok(major) => major < 9,
+        Err(_) => true,
+    }
+}
+
+fn ffmpeg_supports_input_thread_queue_size() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        check_ffmpeg()
+            .map(|line| ffmpeg_supports_input_thread_queue_size_from_version(&line))
+            .unwrap_or(true)
+    })
+}
+
 pub fn default_encoder() -> Encoder {
     if vaapi_available() {
         Encoder::Vaapi
@@ -658,7 +685,7 @@ Options:
   --no-hwdecode        force CPU decoding
   --chunk SECS         chunk length in seconds for file mode               (default: 60)
   --workers N          parallel chunk workers in file mode                 (default: auto)
-  --qp N               h264_vaapi quality, lower = better                  (default: 20)
+  --qp N               h264_vaapi quality, lower = better                  (default: 20, 23 in --live)
   --crf N              x264 quality, lower = better                        (default: 16)
   --cq N               h264_nvenc quality, lower = better                  (default: 18)
   --vt-q N             h264_videotoolbox quality (1..100), higher = better (default: 65)
@@ -686,6 +713,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
     let mut audio: Option<PathBuf> = None;
     let mut encoder_explicit = false;
     let mut preset_set = false;
+    let mut qp_explicit = false;
     let mut workers = 0usize;
     let mut out_res: Option<(usize, usize)> = None;
     let mut cap_res: Option<(usize, usize)> = None;
@@ -827,6 +855,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
                 i += 1;
             }
             "--qp" => {
+                qp_explicit = true;
                 cfg.qp = val(i)?.parse().map_err(|_| "invalid --qp".to_string())?;
                 i += 1;
             }
@@ -886,6 +915,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, String> {
     }
     if out_res.is_some() && cfg.scale.is_some() {
         return Err("cannot specify both --out-res and --scale".to_string());
+    }
+    if cfg.live_dev.is_some() && !qp_explicit {
+        cfg.qp = 23;
     }
 
     cfg.output = output.unwrap_or_else(|| {
@@ -1208,16 +1240,11 @@ fn spawn_nv12_encoder(
     enc_cmd.args(["-i", "pipe:0"]);
 
     if let Some((a_fmt, a_dev)) = audio_live {
-        enc_cmd.args([
-            "-use_wallclock_as_timestamps",
-            "1",
-            "-thread_queue_size",
-            "512",
-            "-f",
-            a_fmt,
-            "-i",
-            a_dev,
-        ]);
+        enc_cmd.args(["-use_wallclock_as_timestamps", "1"]);
+        if ffmpeg_supports_input_thread_queue_size() {
+            enc_cmd.args(["-thread_queue_size", "512"]);
+        }
+        enc_cmd.args(["-f", a_fmt, "-i", a_dev]);
     }
 
     match cfg.encoder {
@@ -1284,7 +1311,17 @@ fn spawn_nv12_encoder(
     }
 
     if audio_live.is_some() {
-        enc_cmd.args(["-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"]);
+        enc_cmd.args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+        ]);
     }
     if live_mode {
         enc_cmd.args(["-f", "matroska"]);
@@ -1419,9 +1456,10 @@ pub fn format_gpu_timings(prefix: &str, st: &gpu::GpuPassTimings) -> Option<Stri
     let na = st.warp_a_samples.max(1) as f64;
     let nb = st.warp_b_samples.max(1) as f64;
     let n = st.samples as f64;
+    let np = st.prep_samples.max(1) as f64;
     Some(format!(
         "{prefix} GPU pass avg (ms): prep={:.2}, flow_fwd={:.2}, flow_bwd+mid={:.2}, warp_a={:.2}, warp_b={:.2}, rcas={:.2} | max_pass={:.2} ms",
-        st.prep_ms / na,
+        st.prep_ms / np,
         st.flow_fwd_ms / na,
         st.flow_bwd_ms / na,
         st.warp_a_ms / na,
@@ -1982,8 +2020,99 @@ fn negotiate_v4l2_capture(
     (cand_fmt, cand_w, cand_h, req_fps, false)
 }
 
+fn build_v4l2_vf_filter(
+    in_fmt: Option<&str>,
+    actual_w: usize,
+    actual_h: usize,
+    sw: usize,
+    sh: usize,
+    is_native_nv12: bool,
+) -> Option<String> {
+    let resize = actual_w != sw || actual_h != sh;
+    if is_native_nv12 && !resize {
+        None
+    } else if in_fmt == Some("mjpeg") {
+        if resize {
+            Some(format!(
+                "scale={sw}:{sh}:in_range=pc:out_range=tv,format=nv12"
+            ))
+        } else {
+            Some("scale=in_range=pc:out_range=tv,format=nv12".to_string())
+        }
+    } else if resize {
+        Some(format!("scale={sw}:{sh},format=nv12"))
+    } else {
+        Some("format=nv12".to_string())
+    }
+}
+
+fn build_macos_avfoundation_vf_filter(in_fps: usize, sw: usize, sh: usize) -> String {
+    format!("fps={in_fps},scale={sw}:{sh},format=nv12")
+}
+
+fn parse_alsa_card_dev(dev: &str) -> Option<(String, Option<String>)> {
+    let rest = dev
+        .strip_prefix("plughw:")
+        .or_else(|| dev.strip_prefix("hw:"))?;
+    let mut parts = rest.split(',');
+    let card = parts.next()?;
+    let device = parts.next();
+    let is_index = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    (is_index(card) && device.is_none_or(is_index))
+        .then(|| (card.to_string(), device.map(str::to_string)))
+}
+
+fn find_pulse_source_for_alsa(
+    pactl_output: &str,
+    card: &str,
+    device: Option<&str>,
+) -> Option<String> {
+    let mut name: Option<&str> = None;
+    let mut alsa_card: Option<&str> = None;
+    let mut alsa_device: Option<&str> = None;
+    // The trailing sentinel flushes the last block.
+    for line in pactl_output.lines().chain(std::iter::once("Source #")) {
+        let line = line.trim();
+        if line.starts_with("Source #") {
+            if alsa_card == Some(card) && device.is_none_or(|d| alsa_device == Some(d)) {
+                if let Some(n) = name.filter(|n| !n.ends_with(".monitor")) {
+                    return Some(n.to_string());
+                }
+            }
+            name = None;
+            alsa_card = None;
+            alsa_device = None;
+        } else if let Some(v) = line.strip_prefix("Name:") {
+            name = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("alsa.card =") {
+            alsa_card = Some(v.trim().trim_matches('"').trim());
+        } else if let Some(v) = line.strip_prefix("alsa.device =") {
+            alsa_device = Some(v.trim().trim_matches('"').trim());
+        }
+    }
+    None
+}
+
 fn detect_audio_backend(cfg: &Cfg) -> Option<(&'static str, String)> {
     let dev = cfg.audio_dev.as_ref()?;
+    if cfg.audio_backend.is_none() && cfg!(target_os = "linux") {
+        if let Some((card, device)) = parse_alsa_card_dev(dev) {
+            if let Ok(out) = cmd_new("pactl")
+                .env("LC_ALL", "C")
+                .args(["list", "sources"])
+                .output()
+            {
+                if out.status.success() {
+                    let listing = String::from_utf8_lossy(&out.stdout);
+                    if let Some(src) =
+                        find_pulse_source_for_alsa(&listing, &card, device.as_deref())
+                    {
+                        return Some(("pulse", src));
+                    }
+                }
+            }
+        }
+    }
     let backend = match cfg.audio_backend.as_deref() {
         Some("pulse") => "pulse",
         Some("alsa") => "alsa",
@@ -2004,6 +2133,38 @@ fn detect_audio_backend(cfg: &Cfg) -> Option<(&'static str, String)> {
     Some((backend, dev.clone()))
 }
 
+fn wait_live_encoder(
+    enc: &mut std::process::Child,
+    has_audio: bool,
+) -> Result<(std::process::ExitStatus, bool), String> {
+    if !has_audio {
+        return enc.wait().map(|st| (st, false)).map_err(|e| e.to_string());
+    }
+    let poll = |enc: &mut std::process::Child, tries: u32| {
+        for _ in 0..tries {
+            if let Some(st) = enc.try_wait().map_err(|e| e.to_string())? {
+                return Ok::<_, String>(Some(st));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(None)
+    };
+    if let Some(st) = poll(enc, 50)? {
+        return Ok((st, false));
+    }
+    #[cfg(unix)]
+    {
+        let _ = cmd_new("kill")
+            .args(["-INT", &enc.id().to_string()])
+            .status();
+        if let Some(st) = poll(enc, 30)? {
+            return Ok((st, true));
+        }
+    }
+    let _ = enc.kill();
+    enc.wait().map(|st| (st, false)).map_err(|e| e.to_string())
+}
+
 fn run_live_capture(
     cfg: &mut Cfg,
     gpu_ctx: &Option<Arc<gpu::GpuCtx>>,
@@ -2016,6 +2177,9 @@ fn run_live_capture(
 
     let mut cap_cmd = cmd_new("ffmpeg");
     cap_cmd.args(["-v", "error", "-nostdin"]);
+    if ffmpeg_supports_input_thread_queue_size() {
+        cap_cmd.args(["-thread_queue_size", "64"]);
+    }
     let fmt_desc: String;
     let (sw, sh): (usize, usize);
 
@@ -2024,10 +2188,10 @@ fn run_live_capture(
         sh = req_h;
         fmt_desc = "avfoundation->nv12".to_string();
         cap_cmd.args([
-            "-thread_queue_size",
-            "64",
             "-f",
             "avfoundation",
+            "-pixel_format",
+            "nv12",
             "-framerate",
             &cfg.in_fps.to_string(),
             "-video_size",
@@ -2035,7 +2199,7 @@ fn run_live_capture(
             "-i",
             &dev,
             "-vf",
-            &format!("scale={sw}:{sh},format=nv12"),
+            &build_macos_avfoundation_vf_filter(cfg.in_fps, sw, sh),
         ]);
     } else if cfg!(target_os = "windows") {
         sw = req_w;
@@ -2047,8 +2211,6 @@ fn run_live_capture(
             format!("video={dev}")
         };
         cap_cmd.args([
-            "-thread_queue_size",
-            "64",
             "-f",
             "dshow",
             "-video_size",
@@ -2084,7 +2246,7 @@ fn run_live_capture(
                 format!("[live] camera negotiated {sw}x{sh} (requested {req_w}x{req_h})"),
             );
         }
-        cap_cmd.args(["-thread_queue_size", "64", "-f", "v4l2"]);
+        cap_cmd.args(["-f", "v4l2"]);
         if let Some(ref f) = in_fmt {
             cap_cmd.args(["-input_format", f]);
         }
@@ -2096,16 +2258,19 @@ fn run_live_capture(
             "-i",
             &dev,
         ]);
-        if is_native_nv12 && actual_w == sw && actual_h == sh {
-            fmt_desc = "nv12".to_string();
-        } else {
+        if let Some(vf) = build_v4l2_vf_filter(
+            in_fmt.as_deref(),
+            actual_w,
+            actual_h,
+            sw,
+            sh,
+            is_native_nv12,
+        ) {
             let src_tag = in_fmt.as_deref().unwrap_or("v4l2");
             fmt_desc = format!("{src_tag}->nv12");
-            if actual_w != sw || actual_h != sh {
-                cap_cmd.args(["-vf", &format!("scale={sw}:{sh},format=nv12")]);
-            } else {
-                cap_cmd.args(["-vf", "format=nv12"]);
-            }
+            cap_cmd.args(["-vf", &vf]);
+        } else {
+            fmt_desc = "nv12".to_string();
         }
     }
     cap_cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
@@ -2125,6 +2290,33 @@ fn run_live_capture(
             "odd frame sizes unsupported (in {sw}x{sh}, out {ow}x{oh})"
         ));
     }
+
+    let mut engine = match cfg.backend {
+        Backend::Native => InterpEngine::Cpu {
+            mf: None,
+            tsr_hist: upscale::CpuTsrHistory::new(ow, oh),
+            mode: cfg.upscale_mode,
+            sharpness: cfg.sharpness,
+        },
+        Backend::Vulkan => {
+            let ctx = gpu_ctx
+                .as_ref()
+                .ok_or_else(|| "internal error: missing GPU context".to_string())?;
+            InterpEngine::Gpu {
+                sess: Box::new(gpu::GpuSession::new(
+                    ctx.clone(),
+                    sw,
+                    sh,
+                    ow,
+                    oh,
+                    cfg.upscale_mode,
+                    cfg.sharpness,
+                )),
+                ready: false,
+            }
+        }
+        _ => return Err("live mode requires GPU or native backend".to_string()),
+    };
 
     let mut cap = cap_cmd
         .stdout(Stdio::piped())
@@ -2158,33 +2350,6 @@ fn run_live_capture(
 
     let mut rd = BufReader::with_capacity(1 << 22, cap.stdout.take().unwrap());
     let wr = BufWriter::with_capacity(1 << 22, enc.stdin.take().unwrap());
-
-    let mut engine = match cfg.backend {
-        Backend::Native => InterpEngine::Cpu {
-            mf: None,
-            tsr_hist: upscale::CpuTsrHistory::new(ow, oh),
-            mode: cfg.upscale_mode,
-            sharpness: cfg.sharpness,
-        },
-        Backend::Vulkan => {
-            let ctx = gpu_ctx
-                .as_ref()
-                .ok_or_else(|| "internal error: missing GPU context".to_string())?;
-            InterpEngine::Gpu {
-                sess: Box::new(gpu::GpuSession::new(
-                    ctx.clone(),
-                    sw,
-                    sh,
-                    ow,
-                    oh,
-                    cfg.upscale_mode,
-                    cfg.sharpness,
-                )),
-                ready: false,
-            }
-        }
-        _ => return Err("live mode requires GPU or native backend".to_string()),
-    };
 
     if cfg.read_stdin_quit {
         let stop_stdin = cancel.clone();
@@ -2405,9 +2570,16 @@ fn run_live_capture(
 
     let _ = cap.kill();
     let _ = cap.wait();
-    let st = enc.wait().map_err(|e| e.to_string())?;
+    let (st, sent_sigint) = wait_live_encoder(&mut enc, audio_live.is_some())?;
     if result.is_ok() && !st.success() {
-        result = Err(format!("live encoder failed with {st}"));
+        if sent_sigint && cfg.output.metadata().is_ok_and(|m| m.len() > 0) {
+            emit_log(
+                events,
+                format!("[live] encoder finalized via SIGINT ({st})"),
+            );
+        } else {
+            result = Err(format!("live encoder failed with {st}"));
+        }
     }
     if let Some(tx) = events {
         if result.is_ok() {
@@ -2863,6 +3035,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ffmpeg_input_thread_queue_size_version_gate() {
+        for (line, expected) in [
+            ("ffmpeg version 8.0.1-3ubuntu2+esm5 ...", true),
+            ("ffmpeg version 7.1 ...", true),
+            ("ffmpeg version n6.1.1 ...", true),
+            ("ffmpeg version 9.0 ...", false),
+            ("ffmpeg version 9.1 Copyright ...", false),
+            ("ffmpeg version 10.0 ...", false),
+            ("ffmpeg version N-119000-gabcdef ...", false),
+            ("ffmpeg", true),
+        ] {
+            assert_eq!(
+                ffmpeg_supports_input_thread_queue_size_from_version(line),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn classify_tiers_and_auto_tune_presets() {
         assert_eq!(classify_device_tier("IntegratedGpu", "Intel(R) UHD Graphics 620"), DeviceTier::IntegratedLaptop);
         assert_eq!(classify_device_tier("DiscreteGpu", "NVIDIA GeForce RTX 4070"), DeviceTier::DiscreteWorkstation);
@@ -2895,5 +3087,88 @@ mod tests {
             CliParseOutcome::Config(cfg) => assert!(cfg.auto_tune),
             _ => panic!("expected config"),
         }
+    }
+
+    #[test]
+    fn cli_live_qp_default_and_override() {
+        let qp = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            match parse_cli_args(&args).unwrap() {
+                CliParseOutcome::Config(cfg) => cfg.qp,
+                _ => panic!("expected config"),
+            }
+        };
+        assert_eq!(qp(&["--live", "/dev/video0"]), 23);
+        assert_eq!(qp(&["--live", "/dev/video0", "--qp", "19"]), 19);
+        assert_eq!(qp(&["-i", "clip.mp4"]), 20);
+    }
+
+    #[test]
+    fn v4l2_vf_filter_normalizes_mjpeg_range() {
+        let vf = |fmt, w, h, native| build_v4l2_vf_filter(Some(fmt), w, h, 640, 480, native);
+        assert_eq!(
+            vf("mjpeg", 640, 480, false).as_deref(),
+            Some("scale=in_range=pc:out_range=tv,format=nv12")
+        );
+        assert_eq!(
+            vf("mjpeg", 641, 481, false).as_deref(),
+            Some("scale=640:480:in_range=pc:out_range=tv,format=nv12")
+        );
+        assert_eq!(
+            vf("yuyv422", 640, 480, false).as_deref(),
+            Some("format=nv12")
+        );
+        assert_eq!(
+            vf("yuyv422", 641, 481, false).as_deref(),
+            Some("scale=640:480,format=nv12")
+        );
+        assert_eq!(vf("nv12", 640, 480, true), None);
+    }
+
+    #[test]
+    fn macos_avfoundation_vf_filter_paces_fps() {
+        assert_eq!(
+            build_macos_avfoundation_vf_filter(30, 1920, 1080),
+            "fps=30,scale=1920:1080,format=nv12"
+        );
+    }
+
+    #[test]
+    fn gpu_timings_prep_uses_prep_samples_when_static() {
+        let st = gpu::GpuPassTimings {
+            prep_ms: 30.0,
+            prep_samples: 100,
+            warp_a_samples: 0,
+            warp_b_ms: 100.0,
+            warp_b_samples: 100,
+            samples: 100,
+            max_single_pass_ms: 1.5,
+            ..Default::default()
+        };
+        let line = format_gpu_timings("[live]", &st).unwrap();
+        assert!(line.contains("prep=0.30"), "{line}");
+    }
+
+    #[test]
+    fn alsa_card_maps_to_non_monitor_pulse_source() {
+        let parse = |dev| parse_alsa_card_dev(dev);
+        let pair = |c: &str, d: Option<&str>| Some((c.to_string(), d.map(str::to_string)));
+        assert_eq!(parse("plughw:1,0"), pair("1", Some("0")));
+        assert_eq!(parse("hw:2"), pair("2", None));
+        assert_eq!(parse("hw:1,x"), None);
+        assert_eq!(parse("default"), None);
+
+        let listing = "Source #0\n\tName: out.monitor\n\t\talsa.card = \"1\"\n\
+                       \t\talsa.device = \"1\"\n\
+                       Source #1\n\tName: mic0\n\t\talsa.card = \"1\"\n\
+                       \t\talsa.device = \"0\"\n\
+                       Source #2\n\tName: mic1\n\t\talsa.card = \"1\"\n\
+                       \t\talsa.device = \"1\"\n\
+                       Source #3\n\tName: cam\n\t\talsa.card = \"2\"\n";
+        let find = |c, d| find_pulse_source_for_alsa(listing, c, d);
+        assert_eq!(find("1", Some("1")).as_deref(), Some("mic1"));
+        assert_eq!(find("1", Some("0")).as_deref(), Some("mic0"));
+        assert_eq!(find("2", None).as_deref(), Some("cam"));
+        assert_eq!(find("3", None), None);
     }
 }

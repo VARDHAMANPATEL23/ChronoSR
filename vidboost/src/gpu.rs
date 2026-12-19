@@ -97,6 +97,7 @@ pub struct GpuPassTimings {
     pub warp_b_ms: f64,
     pub rcas_ms: f64,
     pub max_single_pass_ms: f64,
+    pub prep_samples: u64,
     pub warp_a_samples: u64,
     pub warp_b_samples: u64,
     pub samples: u64,
@@ -800,7 +801,9 @@ fn mid_init_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
     let jm2 = max(byi - 2, 0);
     let jp2 = min(byi + 2, i32(p.bh) - 1);
 
-    var cands = array<vec2<i32>, 13>(
+    let med_f = median4_m(load_f(bxi, jm), load_f(bxi, jp), load_f(im, byi), load_f(ip, byi));
+    let med_b = -median4_m(load_b(bxi, jm), load_b(bxi, jp), load_b(im, byi), load_b(ip, byi));
+    var cands = array<vec2<i32>, 15>(
         vec2<i32>(0, 0),
         fc,
         -bc,
@@ -814,17 +817,23 @@ fn mid_init_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
         -load_b(ip2, byi),
         load_f(bxi, jm2),
         load_f(bxi, jp2),
+        med_f,
+        med_b,
     );
     var best = vec2<i32>(0, 0);
     var best_cost: u32 = 0xffffffffu;
-    for (var k: u32 = 0u; k < 13u; k = k + 1u) {
+    for (var k: u32 = 0u; k < 15u; k = k + 1u) {
         let cand = cands[k];
         var dup = false;
         for (var m: u32 = 0u; m < k; m = m + 1u) {
             if (all(cand == cands[m])) { dup = true; break; }
         }
         if (dup) { continue; }
-        let s = sym_hamming_4x4(bx, by, cand.x, cand.y);
+        var s = sym_hamming_4x4(bx, by, cand.x, cand.y);
+        if (s != 0xffffffffu) {
+            s += 2u * min(u32(abs(cand.x - med_f.x) + abs(cand.y - med_f.y)),
+                          u32(abs(cand.x - med_b.x) + abs(cand.y - med_b.y)));
+        }
         if (s < best_cost) {
             best_cost = s;
             best = cand;
@@ -861,8 +870,8 @@ fn mid_refine_l1(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var best = c0;
     var best_cost = reg_cost_m(sym_hamming_4x4(bx, by, c0.x, c0.y), c0, med);
-    var cands = array<vec2<i32>, 5>(vn, vs, vw, ve, vec2<i32>(0, 0));
-    for (var k: u32 = 0u; k < 5u; k = k + 1u) {
+    var cands = array<vec2<i32>, 6>(vn, vs, vw, ve, med, vec2<i32>(0, 0));
+    for (var k: u32 = 0u; k < 6u; k = k + 1u) {
         let cand = cands[k];
         var dup = all(cand == c0);
         if (!dup) {
@@ -1065,6 +1074,7 @@ struct QuadFlow {
     w00: flt, w10: flt, w01: flt, w11: flt,
     occ_wt_b: flt,
     occ_factor: flt,
+    flow_spread: flt,
     hud_lock: bool,
     uniform_flow: bool,
 };
@@ -1077,6 +1087,7 @@ fn gather_quad_flow(px: f32, py: f32) -> QuadFlow {
         q.uniform_flow = true;
         q.occ_wt_b = t;
         q.occ_factor = flt(0.0);
+        q.flow_spread = flt(0.0);
         if (!q.hud_lock && wp.mode == 3u && wp.t_val > 0.5) {
             q.vm00 = sample_flow_b_l0(px, py);
         } else {
@@ -1090,6 +1101,7 @@ fn gather_quad_flow(px: f32, py: f32) -> QuadFlow {
         q.uniform_flow = true;
         q.occ_wt_b = t;
         q.occ_factor = flt(0.0);
+        q.flow_spread = flt(0.0);
         return q;
     }
     q.hud_lock = false;
@@ -1120,6 +1132,7 @@ fn gather_quad_flow(px: f32, py: f32) -> QuadFlow {
         abs(q.vm11.x - q.vm00.x) + abs(q.vm11.y - q.vm00.y)
     );
     q.uniform_flow = d_max < flt(0.5);
+    q.flow_spread = d_max;
     q.occ_wt_b = t;
     q.occ_factor = flt(0.0);
     return q;
@@ -1164,7 +1177,7 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
         var cand_wts = array<flt, 4>(flt(0.0), flt(0.0), flt(0.0), flt(0.0));
         var cands_v = array<vec2f, 4>(q.vm00, q.vm10, q.vm01, q.vm11);
         var cands_w = array<flt, 4>(q.w00, q.w10, q.w01, q.w11);
-        let reg = flt(0.0020);
+        let reg = flt(0.012);
         for (var k: u32 = 0u; k < 4u; k = k + 1u) {
             let cv = cands_v[k];
             let p0x = px - f32(t * cv.x);
@@ -1236,18 +1249,21 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
 
         let f_at_0 = sample_flow_f_l0(p0x, p0y);
         let b_at_f = sample_flow_b_l0(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y));
-        let perr_0 = abs(f32(sample_y0(p0x, p0y)) - f32(sample_y1(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y))));
+        let y0_m = sample_y0(p0x, p0y);
+        let perr_0 = abs(f32(y0_m) - f32(sample_y1(p0x + f32(f_at_0.x), p0y + f32(f_at_0.y))));
         let perr_th0 = select(0.12, 0.06, length(vec2<f32>(f_at_0)) < 1.5);
-        let err_0 = length(vec2<f32>(f_at_0 + b_at_f)) + max(perr_0 - perr_th0, 0.0) * 32.0;
+        let err_0 = max(length(vec2<f32>(f_at_0 + b_at_f)), length(vec2<f32>(v - f_at_0))) + max(perr_0 - perr_th0, 0.0) * 32.0;
 
         let b_at_1 = sample_flow_b_l0(p1x, p1y);
         let f_at_b = sample_flow_f_l0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y));
-        let perr_1 = abs(f32(sample_y1(p1x, p1y)) - f32(sample_y0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y))));
+        let y1_m = sample_y1(p1x, p1y);
+        let perr_1 = abs(f32(y1_m) - f32(sample_y0(p1x + f32(b_at_1.x), p1y + f32(b_at_1.y))));
         let perr_th1 = select(0.12, 0.06, length(vec2<f32>(b_at_1)) < 1.5);
-        let err_1 = length(vec2<f32>(b_at_1 + f_at_b)) + max(perr_1 - perr_th1, 0.0) * 32.0;
+        let err_1 = max(length(vec2<f32>(b_at_1 + f_at_b)), length(vec2<f32>(v + b_at_1))) + max(perr_1 - perr_th1, 0.0) * 32.0;
 
         let v_len = length(vec2<f32>(v));
-        let occ_thresh = 3.5 + 0.15 * v_len;
+        let mid_perr = abs(f32(y0_m) - f32(y1_m));
+        let occ_thresh = min(2.5 + 0.08 * v_len, 6.0);
         let min_err = min(err_0, err_1);
         let max_err = max(err_0, err_1);
         let fb_lo = max(occ_thresh * 0.80, 2.8);
@@ -1257,6 +1273,19 @@ fn eval_pixel_flow(q: QuadFlow, px: f32, py: f32) -> FlowEval {
         if (v_len > 2.5 && max_err > occ_thresh) {
             let fb_fg = flt(clamp((max_err - occ_thresh) / max(occ_thresh * 0.5, 2.0), 0.0, 1.0));
             fb = max(fb, fb_fg);
+        }
+        let spread = f32(q.flow_spread);
+        if (spread > 4.0) {
+            let spread_w = clamp((spread - 4.0) / 8.0, 0.0, 1.0);
+            if (mid_perr > 0.045) {
+                fb = max(fb, flt(clamp((mid_perr - 0.045) / 0.06, 0.0, 1.0) * spread_w));
+            }
+            if (spread > 10.0 && min_err > 1.8) {
+                fb = max(fb, flt(clamp((min_err - 1.8) / 2.2, 0.0, 1.0) * spread_w));
+            }
+        }
+        if (v_len > 2.0 && mid_perr > 0.08 && (spread > 2.0 || min_err > 1.5)) {
+            fb = max(fb, flt(clamp((mid_perr - 0.08) / 0.10, 0.0, 1.0)));
         }
         if (max_err > occ_thresh) {
             occ_factor = flt(clamp((max_err - occ_thresh) * 0.5, 0.0, 1.0));
@@ -1481,20 +1510,86 @@ fn tile_fill_y(
             let tx = i32(k) - ty * tile_w;
             let ix = base_ix + tx;
             let iy = base_iy + ty;
-            let lq_x = clamp(i32(round((f32(ix) + 0.5) * inv_2sx - 0.75)) - wqx, 0, 7);
-            let lq_y = clamp(i32(round((f32(iy) + 0.5) * inv_2sy - 0.75)) - wqy, 0, 7);
-            let fidx = lq_y * 8 + lq_x;
-            let fv = sh_flow[fidx];
-            if (fv.w < flt(0.0)) {
+            let qfx = clamp((f32(ix) + 0.5) * inv_2sx - 0.75 - f32(wqx), 0.0, 7.0);
+            let qfy = clamp((f32(iy) + 0.5) * inv_2sy - 0.75 - f32(wqy), 0.0, 7.0);
+            let x0 = i32(floor(qfx));
+            let y0 = i32(floor(qfy));
+            let x1 = min(x0 + 1, 7);
+            let y1 = min(y0 + 1, 7);
+            let fx = flt(qfx - f32(x0));
+            let fy = flt(qfy - f32(y0));
+            let nn_x = clamp(i32(round(qfx)), 0, 7);
+            let nn_y = clamp(i32(round(qfy)), 0, 7);
+            let f_nn = sh_flow[nn_y * 8 + nn_x];
+            if (f_nn.w < flt(0.0)) {
                 sh_tile[k] = load_y0_i(ix, iy) * omt + load_y1_i(ix, iy) * t;
             } else {
-                let ya = sample_y0(f32(ix) - f32(t * fv.x), f32(iy) - f32(t * fv.y));
-                let yb = sample_y1(f32(ix) + f32(omt * fv.x), f32(iy) + f32(omt * fv.y));
-                let mc = ya * (flt(1.0) - fv.z) + yb * fv.z;
-                var fb_eff = sh_fb[fidx];
+                let one = flt(1.0);
+                let f00 = sh_flow[y0 * 8 + x0];
+                let f10 = sh_flow[y0 * 8 + x1];
+                let f01 = sh_flow[y1 * 8 + x0];
+                let f11 = sh_flow[y1 * 8 + x1];
+                let b00 = sh_fb[y0 * 8 + x0];
+                let b10 = sh_fb[y0 * 8 + x1];
+                let b01 = sh_fb[y1 * 8 + x0];
+                let b11 = sh_fb[y1 * 8 + x1];
+                let any_hud = (f00.w < flt(0.0)) || (f10.w < flt(0.0)) ||
+                              (f01.w < flt(0.0)) || (f11.w < flt(0.0));
+                let v_spread = max(
+                    max(abs(f10.x - f00.x) + abs(f10.y - f00.y),
+                        abs(f01.x - f00.x) + abs(f01.y - f00.y)),
+                    abs(f11.x - f00.x) + abs(f11.y - f00.y)
+                );
+                var ya: flt;
+                var yb: flt;
+                var wt_b: flt;
+                var fb_eff: flt;
+                var d_lo = flt(0.045);
+                var d_sp = flt(0.065);
+                if (!any_hud && v_spread <= flt(2.5)) {
+                    let w00 = (one - fx) * (one - fy);
+                    let w10 = fx * (one - fy);
+                    let w01 = (one - fx) * fy;
+                    let w11 = fx * fy;
+                    let fv = f00.xyz * w00 + f10.xyz * w10 + f01.xyz * w01 + f11.xyz * w11;
+                    wt_b = fv.z;
+                    fb_eff = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+                    ya = sample_y0(f32(ix) - f32(t * fv.x), f32(iy) - f32(t * fv.y));
+                    yb = sample_y1(f32(ix) + f32(omt * fv.x), f32(iy) + f32(omt * fv.y));
+                    d_lo = select(flt(0.10), flt(0.16), abs(wt_b - t) >= flt(0.20));
+                    d_sp = select(flt(0.10), flt(0.14), abs(wt_b - t) >= flt(0.20));
+                } else {
+                    var flows = array<vec4f, 5>(f_nn, f00, f10, f01, f11);
+                    var bases = array<flt, 5>(sh_fb[nn_y * 8 + nn_x], b00, b10, b01, b11);
+                    var tested: array<vec2f, 5>;
+                    var count = 0u;
+                    var best_score = flt(10.0);
+                    for (var i = 0u; i < 5u; i++) {
+                        let fv = flows[i];
+                        if (fv.w < flt(0.0)) { continue; }
+                        var dup = false;
+                        for (var j = 0u; j < count; j++) {
+                            let delta = abs(fv.xy - tested[j]);
+                            if (delta.x + delta.y <= flt(0.25)) { dup = true; break; }
+                        }
+                        if (dup) { continue; }
+                        tested[count] = fv.xy;
+                        count++;
+                        let a = sample_y0(f32(ix) - f32(t * fv.x), f32(iy) - f32(t * fv.y));
+                        let b = sample_y1(f32(ix) + f32(omt * fv.x), f32(iy) + f32(omt * fv.y));
+                        let dist_pen = select(flt(0.03), flt(0.0), i == 0u);
+                        let score = abs(a - b) + bases[i] * flt(0.15) + dist_pen;
+                        if (score < best_score) {
+                            best_score = score;
+                            ya = a;
+                            yb = b;
+                            wt_b = fv.z;
+                            fb_eff = bases[i];
+                        }
+                    }
+                }
+                let mc = ya * (one - wt_b) + yb * wt_b;
                 let d_mc = abs(ya - yb);
-                let d_lo = select(flt(0.10), flt(0.16), abs(fv.z - t) >= flt(0.20));
-                let d_sp = select(flt(0.10), flt(0.14), abs(fv.z - t) >= flt(0.20));
                 if (d_mc > d_lo) {
                     fb_eff = max(fb_eff, clamp((d_mc - d_lo) / d_sp, flt(0.0), flt(1.0)));
                 }
@@ -2761,8 +2856,11 @@ struct PrepSlotBgs {
 
 struct DirFlowChain {
     bg_l3: wgpu::BindGroup,
+    bg_l3_j1: wgpu::BindGroup,
+    bg_l3_j2: wgpu::BindGroup,
     bg_l2_up: wgpu::BindGroup,
     bg_l2_j1: wgpu::BindGroup,
+    bg_l2_j2: wgpu::BindGroup,
     bg_l1_up: wgpu::BindGroup,
     bg_l1_j1: wgpu::BindGroup,
 }
@@ -2797,6 +2895,7 @@ pub struct GpuSession {
     dir_chains_b: [DirFlowChain; 2],
     mid_init_bgs: [wgpu::BindGroup; 2],
     mid_ref_bgs: [wgpu::BindGroup; 2],
+    mid_ref2_bgs: [wgpu::BindGroup; 2],
     mid_subpx_bgs: [wgpu::BindGroup; 2],
     wp_buf: wgpu::Buffer,
     warp_bgs: [[wgpu::BindGroup; 2]; 2],
@@ -2959,6 +3058,7 @@ impl GpuSession {
         let cv_l3 = [cen_l3[0].create_view(&Default::default()), cen_l3[1].create_view(&Default::default())];
 
         let flow_l3 = mk_st_tex("flow_l3", bw3, bh3, ctx.flow_tex_fmt);
+        let flow_l3_tmp = mk_st_tex("flow_l3_tmp", bw3, bh3, ctx.flow_tex_fmt);
         let flow_l2_a = mk_st_tex("flow_l2_a", bw2, bh2, ctx.flow_tex_fmt);
         let flow_l2_b = mk_st_tex("flow_l2_b", bw2, bh2, ctx.flow_tex_fmt);
         let flow_l1_tmp = mk_st_tex("flow_l1_tmp", bw1, bh1, ctx.flow_tex_fmt);
@@ -2967,6 +3067,7 @@ impl GpuSession {
         let flow_m1 = mk_st_tex("flow_m1", bw1, bh1, ctx.flow_tex_fmt);
 
         let fv_l3 = flow_l3.create_view(&Default::default());
+        let fv_l3_tmp = flow_l3_tmp.create_view(&Default::default());
         let fv_l2_a = flow_l2_a.create_view(&Default::default());
         let fv_l2_b = flow_l2_b.create_view(&Default::default());
         let fv_l1_tmp = flow_l1_tmp.create_view(&Default::default());
@@ -3109,7 +3210,7 @@ impl GpuSession {
 
         let dp_l3 = mk_uniform(
             "dir_l3",
-            bytemuck::bytes_of(&DirParams { w: w3, h: h3, bw: bw3, bh: bh3, pbw: bw3, pbh: bh3, range: 10, lambda: 4 }),
+            bytemuck::bytes_of(&DirParams { w: w3, h: h3, bw: bw3, bh: bh3, pbw: bw3, pbh: bh3, range: 12, lambda: 4 }),
         );
         let dp_l2 = mk_uniform(
             "dir_l2",
@@ -3117,7 +3218,7 @@ impl GpuSession {
         );
         let dp_l1 = mk_uniform(
             "dir_l1",
-            bytemuck::bytes_of(&DirParams { w: w1, h: h1, bw: bw1, bh: bh1, pbw: bw2, pbh: bh2, range: 2, lambda: 4 }),
+            bytemuck::bytes_of(&DirParams { w: w1, h: h1, bw: bw1, bh: bh1, pbw: bw2, pbh: bh2, range: 2, lambda: 5 }),
         );
 
         let mk_dir_bg = |u: &wgpu::Buffer, ca: &wgpu::TextureView, cb: &wgpu::TextureView, pin: &wgpu::TextureView, pout: &wgpu::TextureView, pa: &wgpu::TextureView, pb: &wgpu::TextureView| {
@@ -3140,9 +3241,12 @@ impl GpuSession {
 
         let mk_dir_chain = |sa: usize, sb: usize, out_flow: &wgpu::TextureView| DirFlowChain {
             bg_l3: mk_dir_bg(&dp_l3, &cv_l3[sa], &cv_l3[sb], &fv_l2_a, &fv_l3, &pv_l3[sa], &pv_l3[sb]),
+            bg_l3_j1: mk_dir_bg(&dp_l3, &cv_l3[sa], &cv_l3[sb], &fv_l3, &fv_l3_tmp, &pv_l3[sa], &pv_l3[sb]),
+            bg_l3_j2: mk_dir_bg(&dp_l3, &cv_l3[sa], &cv_l3[sb], &fv_l3_tmp, &fv_l3, &pv_l3[sa], &pv_l3[sb]),
             bg_l2_up: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l3, &fv_l2_a, &pv_l2[sa], &pv_l2[sb]),
             bg_l2_j1: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l2_a, &fv_l2_b, &pv_l2[sa], &pv_l2[sb]),
-            bg_l1_up: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l2_b, &fv_l1_tmp, &pv_l1[sa], &pv_l1[sb]),
+            bg_l2_j2: mk_dir_bg(&dp_l2, &cv_l2[sa], &cv_l2[sb], &fv_l2_b, &fv_l2_a, &pv_l2[sa], &pv_l2[sb]),
+            bg_l1_up: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l2_a, &fv_l1_tmp, &pv_l1[sa], &pv_l1[sb]),
             bg_l1_j1: mk_dir_bg(&dp_l1, &cv_l1[sa], &cv_l1[sb], &fv_l1_tmp, out_flow, &pv_l1[sa], &pv_l1[sb]),
         };
         let dir_chains_f = [mk_dir_chain(0, 1, &fv_f1), mk_dir_chain(1, 0, &fv_f1)];
@@ -3167,8 +3271,9 @@ impl GpuSession {
                 ],
             })
         };
-        let mid_init_bgs = [mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1), mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1)];
-        let mid_ref_bgs = [mk_mid_bg(0, 1, &fv_m1, &fv_l1_tmp), mk_mid_bg(1, 0, &fv_m1, &fv_l1_tmp)];
+        let mid_init_bgs = [mk_mid_bg(0, 1, &fv_m1, &fv_l1_tmp), mk_mid_bg(1, 0, &fv_m1, &fv_l1_tmp)];
+        let mid_ref_bgs = [mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1), mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1)];
+        let mid_ref2_bgs = [mk_mid_bg(0, 1, &fv_m1, &fv_l1_tmp), mk_mid_bg(1, 0, &fv_m1, &fv_l1_tmp)];
         let mid_subpx_bgs = [mk_mid_bg(0, 1, &fv_l1_tmp, &fv_m1), mk_mid_bg(1, 0, &fv_l1_tmp, &fv_m1)];
 
         let out_nv12 = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -3268,6 +3373,7 @@ impl GpuSession {
         keep_textures.extend(hist_uv);
         keep_textures.extend([
             flow_l3,
+            flow_l3_tmp,
             flow_l2_a,
             flow_l2_b,
             flow_l1_tmp,
@@ -3309,6 +3415,7 @@ impl GpuSession {
             dir_chains_b,
             mid_init_bgs,
             mid_ref_bgs,
+            mid_ref2_bgs,
             mid_subpx_bgs,
             wp_buf,
             warp_bgs,
@@ -3417,12 +3524,20 @@ impl GpuSession {
         pass.set_bind_group(0, &c.bg_l3, &[]);
         pass.dispatch_workgroups(self.bw3 * self.bh3, 1, 1);
 
+        pass.set_pipeline(&self.ctx.refine_jacobi_pipe);
+        pass.set_bind_group(0, &c.bg_l3_j1, &[]);
+        pass.dispatch_workgroups(self.bw3.div_ceil(8), self.bh3.div_ceil(8), 1);
+        pass.set_bind_group(0, &c.bg_l3_j2, &[]);
+        pass.dispatch_workgroups(self.bw3.div_ceil(8), self.bh3.div_ceil(8), 1);
+
         pass.set_pipeline(&self.ctx.refine_up_pipe);
         pass.set_bind_group(0, &c.bg_l2_up, &[]);
         pass.dispatch_workgroups(self.bw2.div_ceil(8), self.bh2.div_ceil(8), 1);
 
         pass.set_pipeline(&self.ctx.refine_jacobi_pipe);
         pass.set_bind_group(0, &c.bg_l2_j1, &[]);
+        pass.dispatch_workgroups(self.bw2.div_ceil(8), self.bh2.div_ceil(8), 1);
+        pass.set_bind_group(0, &c.bg_l2_j2, &[]);
         pass.dispatch_workgroups(self.bw2.div_ceil(8), self.bh2.div_ceil(8), 1);
 
         pass.set_pipeline(&self.ctx.refine_up_pipe);
@@ -3475,6 +3590,8 @@ impl GpuSession {
 
             pass.set_pipeline(&self.ctx.mid_refine_pipe);
             pass.set_bind_group(0, &self.mid_ref_bgs[s], &[]);
+            pass.dispatch_workgroups(wg1x, wg1y, 1);
+            pass.set_bind_group(0, &self.mid_ref2_bgs[s], &[]);
             pass.dispatch_workgroups(wg1x, wg1y, 1);
 
             pass.set_pipeline(&self.ctx.subpixel_mid_pipe);
@@ -3626,6 +3743,7 @@ impl GpuSession {
                 if self.ts_prep_pending {
                     let p = to_ms(ticks[0], ticks[1]);
                     self.stats.prep_ms += p;
+                    self.stats.prep_samples += 1;
                     self.stats.max_single_pass_ms = self.stats.max_single_pass_ms.max(p);
                     self.ts_prep_pending = false;
                 }
